@@ -36,7 +36,6 @@ jobs:
       - run: cargo clippy --locked --all-targets --features nfc -- -D warnings
       - run: cargo check --locked --no-default-features
       - run: cargo test --locked
-      - run: cargo test --locked --features nfc
       - run: cargo test --locked --release
       - run: cargo test --locked --release --features nfc
       - run: cargo doc --locked --no-deps --features nfc
@@ -44,11 +43,17 @@ jobs:
           RUSTDOCFLAGS: -D warnings -D missing_docs
       - run: cargo test --locked --doc --features nfc
       - uses: cargo-bins/cargo-binstall@851112458b5f28a29e5bc14a690c3f283d9dcc6f # v1.26.2
-      - run: cargo binstall --no-confirm cargo-tarpaulin@0.37.5
+        with:
+          version: "1.28.0"
+      - run: cargo binstall --no-confirm --locked cargo-tarpaulin@0.37.5
       - run: cargo tarpaulin --locked --features nfc --engine llvm --out Xml --fail-under 95
       - uses: chainguard-actions/codecov-codecov-action@4e95a2ab133962d45d778e4ce39d1e21e4e536de # v7.1.1
+        # Stop on verification or upload errors without failing the job.
+        continue-on-error: true
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+          version: v11.3.2
+          fail_ci_if_error: true
           files: cobertura.xml
   firmware:
     runs-on: ubuntu-24.04
