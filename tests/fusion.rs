@@ -10,6 +10,11 @@ mod madgwick_fusion_tests {
         let unnorm = Quaternion::new(2.0, 2.0, 2.0, 2.0).normalized();
         assert!((unnorm.norm() - 1.0).abs() < 1.0e-3);
         assert!((unnorm.w - 0.5).abs() < 1.0e-2);
+        assert_eq!(Quaternion::default(), Quaternion::IDENTITY);
+        assert_eq!(
+            Quaternion::new(f32::INFINITY, 0.0, 0.0, 0.0).normalized(),
+            Quaternion::IDENTITY
+        );
     }
 
     #[test]
@@ -77,6 +82,25 @@ mod madgwick_fusion_tests {
         assert_eq!(fast_inv_sqrt(f32::INFINITY), 0.0);
         assert_eq!(fast_inv_sqrt(-1.0), 0.0);
         assert!((fast_sqrt(4.0) - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn q14_clamps_negative_axis_and_deadbands_each_gyro_axis() {
+        assert_eq!(
+            Quaternion::new(1.0, 0.0, 0.0, 0.0).to_q14_bytes(),
+            [0, 0x40, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            Quaternion::new(0.0, -1.0, 0.0, 0.0).to_q14_bytes(),
+            [0, 0, 0, 0xc0, 0, 0, 0, 0]
+        );
+
+        let mut ahrs = MadgwickAhrs::default();
+        let result = ahrs.update_imu(0.001, 0.002, 0.003, 0.0, 0.0, 1.0);
+        assert_eq!(result, ahrs.quaternion());
+        ahrs.update_imu(0.1, 0.0, 0.0, 0.0, 0.0, 1.0);
+        ahrs.update_imu(0.0, 0.1, 0.0, 0.0, 0.0, 1.0);
+        ahrs.update_imu(0.0, 0.0, 0.1, 0.0, 0.0, 1.0);
     }
 
     #[test]

@@ -1,0 +1,45 @@
+[package]
+name = "heman-sword-companion"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Static Leptos PWA for controlling the He-Man sword firmware"
+license = "MIT"
+publish = false
+
+[dependencies]
+leptos = { version = "0.8", features = ["csr"] }
+wasm-bindgen-futures = "0.4"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+  "console",
+  "Document",
+  "Element",
+  "Event",
+  "EventTarget",
+  "HtmlElement",
+  "Navigator",
+  "Storage",
+  "Window",
+] }
+xiao_nrf52840_sword = { path = ".." }
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[[bin]]
+name = "heman-sword-companion"
+path = "src/main.rs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "warn"

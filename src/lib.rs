@@ -14,6 +14,8 @@
 
 /// BLE command and event TLV protocol.
 pub mod api;
+/// Additive BLE v1.1 commands, capabilities, and events for the companion app.
+pub mod companion_api;
 /// Command application state and deterministic control outcomes.
 pub mod control;
 /// Six-axis Madgwick orientation filter.
@@ -28,6 +30,8 @@ pub mod nfc;
 /// NFC pairing and flash operations.
 #[cfg(any(feature = "nfc", feature = "embedded"))]
 pub mod pairing;
+/// Versioned persisted companion-app runtime configuration.
+pub mod profile;
 /// Raw sensor packet type and validation.
 pub mod sensor;
 /// Bonded-device codecs and backend-driven persistence operations.
@@ -158,3 +162,5 @@ pub fn authenticate_bonded_device(mac: &[u8; 6]) -> bool {
 pub fn get_nfc_pairing_status() -> NfcPairingStatus {
     pairing::get_nfc_pairing_status()
 }
+/// Stationary IMU offset capture and correction.
+pub mod calibration;

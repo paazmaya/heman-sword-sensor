@@ -38,6 +38,14 @@ mod tlv_api_tests {
             Err((OP_SET_LED_MODE, ApiStatus::InvalidParameter))
         );
         assert_eq!(
+            ApiCommand::parse(&[OP_SET_LED_MODE, 6, 0, 1, 2, 3, 4, 5]),
+            Ok(ApiCommand::SetLedMode {
+                mode: LedControlMode::AutoMotion,
+                color: RgbColor::new(1, 2, 3),
+                duration_ms: 0x0504,
+            })
+        );
+        assert_eq!(
             ApiCommand::parse(&[OP_TRIGGER_ANIMATION, 2, 1, 0]),
             Err((OP_TRIGGER_ANIMATION, ApiStatus::InvalidLength))
         );

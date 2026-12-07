@@ -104,6 +104,34 @@ mod led_engine_tests {
         assert!(frame[0].b > 0);
         assert!(frame[NUM_LEDS - 1].b > 0);
         assert!(tip_pixels(&frame).iter().all(|p| *p == RgbColor::BLACK));
+        assert_eq!(
+            LedEngine::default().current_animation(),
+            LedAnimation::IdleBreathing
+        );
+    }
+
+    #[test]
+    fn default_duration_and_breathing_late_phase_are_exercised() {
+        let mut engine = LedEngine::new();
+        engine.start_animation(LedAnimation::UpwardThrust, Some(0));
+        let frame = engine.tick(DURATION_THRUST_MS - 1);
+        assert_eq!(frame[TIP_START], RgbColor::BLACK);
+        engine.tick(1);
+        let terminal = engine.tick(1);
+        assert_eq!(terminal[TIP_START], RgbColor::WHITE);
+
+        let mut breathing = LedEngine::new();
+        breathing.tick(2_001);
+        let late_frame = breathing.tick(0);
+        assert_ne!(late_frame[0], RgbColor::BLACK);
+    }
+
+    #[test]
+    fn motion_stop_fills_unlit_non_tip_pixels_before_fading() {
+        let mut engine = LedEngine::new();
+        engine.start_animation(LedAnimation::MotionStop, Some(1_000));
+        let frame = engine.tick(1);
+        assert_ne!(frame[0], RgbColor::BLACK);
     }
 
     #[test]

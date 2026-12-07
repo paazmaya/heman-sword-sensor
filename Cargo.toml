@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "companion"]
+default-members = ["."]
+
 [package]
 name = "xiao_nrf52840_sword"
 version = "0.1.0"
@@ -135,7 +139,6 @@ optional = true
 [dependencies.nrf-softdevice-s140]
 git = "https://github.com/embassy-rs/nrf-softdevice.git"
 optional = true
-
 
 [profile.release]
 opt-level = "s"

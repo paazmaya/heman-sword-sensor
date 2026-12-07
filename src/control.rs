@@ -56,34 +56,46 @@ pub fn dispatch(raw: &[u8], target: &mut impl CommandTarget) -> Result<(), Dispa
         }
     };
     let opcode = command.opcode();
-    let accepted = if let Some(action) = led_action(&command) {
-        target.enqueue_led(action)
-    } else {
-        match command {
-            ApiCommand::SetThresholds {
-                thrust_threshold,
-                impact_threshold,
-            } => {
-                target.set_thresholds(thrust_threshold, impact_threshold);
-                true
-            }
-            ApiCommand::GetStatus => {
-                target.respond(ApiEvent::CommandAck {
-                    ref_opcode: opcode,
-                    status: ApiStatus::Ok,
-                });
-                target.respond(target.status());
+    let accepted = match command {
+        ApiCommand::SetLedMode {
+            mode,
+            color,
+            duration_ms,
+        } => target.enqueue_led(LedAction::SetMode {
+            mode,
+            color,
+            duration_ms,
+        }),
+        ApiCommand::SetBrightness { brightness } => {
+            target.enqueue_led(LedAction::SetBrightness(brightness))
+        }
+        ApiCommand::TriggerAnimation {
+            animation,
+            duration_ms,
+        } => target.enqueue_led(LedAction::Trigger {
+            animation,
+            duration_ms,
+        }),
+        ApiCommand::SetThresholds {
+            thrust_threshold,
+            impact_threshold,
+        } => {
+            target.set_thresholds(thrust_threshold, impact_threshold);
+            true
+        }
+        ApiCommand::GetStatus => {
+            target.respond(ApiEvent::CommandAck {
+                ref_opcode: opcode,
+                status: ApiStatus::Ok,
+            });
+            target.respond(target.status());
+            return Ok(());
+        }
+        ApiCommand::ClearBondedDevices => {
+            if target.enqueue_clear() {
                 return Ok(());
             }
-            ApiCommand::ClearBondedDevices => {
-                if target.enqueue_clear() {
-                    return Ok(());
-                }
-                false
-            }
-            ApiCommand::SetLedMode { .. }
-            | ApiCommand::SetBrightness { .. }
-            | ApiCommand::TriggerAnimation { .. } => unreachable!("LED action handled above"),
+            false
         }
     };
     target.respond(ApiEvent::CommandAck {

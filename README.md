@@ -30,6 +30,37 @@ RUSTDOCFLAGS='-D warnings -D missing_docs' cargo doc --locked --no-deps --featur
 cargo test --locked --doc --features nfc
 ```
 
+## Rust companion PWA
+
+The static companion is an all-Rust Leptos application in [`companion/`](companion).
+Trunk compiles it to WebAssembly for HTTPS-only static hosting; no backend or
+Node.js toolchain is required. Web Bluetooth works reliably in current
+Android/desktop Chromium browsers. iOS support is best effort and depends on
+the selected browser exposing the standard Web Bluetooth API.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install trunk --locked --version 0.22.2
+cd companion
+trunk serve
+trunk build --release
+```
+
+Upload the generated `companion/dist/` directory to any HTTPS static host. The
+artifact uses relative assets and does not require a provider-specific
+configuration. Bluetooth device selection is always initiated by the user.
+The app directly exposes connection status, live IMU/orientation data, blade
+brightness/animation controls, and original locally synthesized sound effects.
+The default sound engine makes no external network request and uses no
+franchise recordings.
+
+API documentation includes both crates:
+
+```sh
+RUSTDOCFLAGS='-D warnings -D missing_docs' \
+  cargo doc --locked --workspace --no-deps --features nfc
+```
+
 Open [generated API documentation](target/doc/xiao_nrf52840_sword/index.html)
 after `cargo doc`; its examples describe the actual public APIs.
 For host-library line coverage, install `cargo-tarpaulin` and run:
@@ -38,12 +69,11 @@ For host-library line coverage, install `cargo-tarpaulin` and run:
 cargo tarpaulin --locked --features nfc --engine llvm --out Xml --fail-under 95
 ```
 
-The CI gate is **95% host-library line coverage**. The latest local NFC-feature
-run passed **165 integration tests plus 3 doctests**, measuring **98.20%**
-(818/833 executable host-library lines). This is not branch or embedded
-coverage. NFC-feature tests matter: default features do not exercise all
-pairing paths. Targeted mutations of byte order, a threshold boundary, an LED
-terminal frame, and the flash write were all rejected by the regression tests.
+The CI gate is **100% host-library line coverage** for the firmware and for the
+companion's deterministic Rust core. Browser-only Web Bluetooth/Web Audio
+adapters are covered by build checks and remain explicit integration boundaries.
+NFC-feature tests matter: default features do not exercise all pairing paths.
+This is not branch or embedded hardware coverage.
 
 Features: default is empty; `nfc` enables host-testable NFC/pairing logic;
 `embedded` enables the ARM firmware and hardware dependencies. `std` is currently
@@ -70,18 +100,12 @@ the previous 21-byte helper format was inconsistent with firmware storage.
 | `src/firmware/flash.rs`, `led.rs`, `nfc.rs`      | Ordered storage processing, PWM output, NFC boot gate               |
 | `tests/`                                         | Host regressions and protocol/persistence scenarios                 |
 
-Boot initializes the board, IMU, SoftDevice, and GATT server, then waits up to
-**15 seconds** for an external NFC reader to select the local tag. BLE advertising
-starts after this gate. NFC selection is **boot-only**; there is no continuous
-re-tap/re-pair loop.
-
-On timeout, an existing usable record selects whitelist advertising; without a
-usable record, advertising remains open. Initial registration may store a
-placeholder MAC until the client writes a real address. Successful MAC
-persistence interrupts advertising immediately to refresh the whitelist without
-rebooting. While connected, the update applies only after that connection ends;
-it neither disconnects nor re-authenticates the active central. MAC replacement
-and clear requests share one storage FIFO, preserving their arrival order.
+Boot initializes the board, IMU, SoftDevice, and GATT server, then starts open
+BLE advertising immediately. NFC monitoring runs in parallel as optional local
+tag detection; it is no longer an advertising gate and does not identify an
+authenticated phone. The legacy registration-MAC characteristic remains
+available for transition compatibility, but the live firmware does not use a
+phone MAC to whitelist reconnection.
 
 The sampling target is **20 Hz** and LED rendering is **50 Hz**, not guaranteed
 wall-clock delivery rates. Latest-value signals overwrite unread telemetry;
@@ -306,6 +330,7 @@ All multi-byte integers are little-endian.
 | Registration MAC | `0005` | Write         | 6 address bytes, passed directly to the BLE address constructor              |
 | Command/event    | `0006` | Write, Notify | Fixed 16-byte TLV packet                                                     |
 | Orientation      | `0007` | Read, Notify  | 8 bytes: `i16` Q14 quaternion `[w,x,y,z]`, divide by 16384                   |
+| Device info      | `0008` | Read          | 12 bytes: protocol/firmware version, capability bits, status/reset reason    |
 
 Subscribe to command_control **before writing commands**; enable the other CCCDs
 as needed. Read/Notify properties do not promise every state transition is notified.

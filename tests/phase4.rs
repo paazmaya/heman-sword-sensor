@@ -4,6 +4,7 @@ mod phase4_and_6_tests {
         is_valid_nfc_user_page, read_nfc_page, write_nfc_page_sync, NfcPageShadow,
         NFC_MAX_USER_PAGE, NFC_MIN_USER_PAGE,
     };
+    use xiao_nrf52840_sword::pairing::{get_nfc_pairing_status, set_nfc_pairing_status};
     use xiao_nrf52840_sword::pairing::{is_valid_ble_mac, PLACEHOLDER_MAC};
     use xiao_nrf52840_sword::{NfcPairingStatus, NfcPairingStatusCell};
 
@@ -32,11 +33,18 @@ mod phase4_and_6_tests {
             status_cell.set(state);
             assert_eq!(status_cell.get(), state);
         }
+
         assert_eq!(NfcPairingStatus::from_u8(99), None);
         assert_eq!(
             NfcPairingStatusCell::default().get(),
             NfcPairingStatus::Idle
         );
+    }
+
+    #[test]
+    fn pairing_status_wrappers_round_trip_directly() {
+        set_nfc_pairing_status(NfcPairingStatus::Authenticating);
+        assert_eq!(get_nfc_pairing_status(), NfcPairingStatus::Authenticating);
     }
 
     #[test]

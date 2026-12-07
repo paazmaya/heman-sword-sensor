@@ -158,8 +158,9 @@ pub(crate) async fn process_storage_request(sd_flash: &mut SdFlash) {
                 };
 
                 if persisted {
-                    info!("   ✅ MAC persisted via SoftDevice flash; hot-reloading BLE whitelist");
-                    WHITELIST_UPDATE_SIGNAL.signal(Some(new_mac));
+                    info!(
+                        "   ✅ MAC persisted via SoftDevice flash for compatibility; advertising remains open"
+                    );
                 }
                 set_nfc_pairing_status(if persisted {
                     NfcPairingStatus::Success

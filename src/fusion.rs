@@ -106,11 +106,7 @@ impl Quaternion {
         let q = self.normalized();
         let clamp_q14 = |v: f32| -> i16 {
             let scaled = v * QUAT_Q14_SCALE;
-            if scaled >= 16384.0 {
-                16384
-            } else if scaled <= -16384.0 {
-                -16384
-            } else if scaled >= 0.0 {
+            if scaled >= 0.0 {
                 (scaled + 0.5) as i16
             } else {
                 (scaled - 0.5) as i16

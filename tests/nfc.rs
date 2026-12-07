@@ -9,13 +9,13 @@ mod nfc_tests {
         nfc::{is_valid_uid, is_valid_uid_7, NfcFieldState},
         pairing::{
             authenticate_bonded_device as pairing_auth, authenticate_bonded_device_with_backend,
-            authenticate_with_uid, authenticate_with_uid_backend, evaluate_nfc_pairing,
-            get_bonded_devices, get_nfc_pairing_status as pairing_status, is_bonded_device,
-            make_flash_record, parse_flash_record, read_bonded_device, read_bonded_device_full,
-            read_bonded_device_mac, register_bonded_device, unregister_bonded_device,
-            write_bonded_device_to_flash_full, BleConfig, BondedDeviceFull, PairingDecision,
-            FLASH_BONDED_DEVICE_SIZE, FLASH_BONDED_DEVICE_START, FLASH_RECORD_MAGIC,
-            FLASH_RECORD_SIZE, MAX_BONDED_DEVICES,
+            authenticate_with_uid, authenticate_with_uid_backend, bonded_device_mac,
+            evaluate_nfc_pairing, get_bonded_devices, get_nfc_pairing_status as pairing_status,
+            is_bonded_device, make_flash_record, parse_flash_record, read_bonded_device,
+            read_bonded_device_full, read_bonded_device_mac, register_bonded_device,
+            unregister_bonded_device, write_bonded_device_to_flash_full, BleConfig,
+            BondedDeviceFull, PairingDecision, FLASH_BONDED_DEVICE_SIZE, FLASH_BONDED_DEVICE_START,
+            FLASH_RECORD_MAGIC, FLASH_RECORD_SIZE, MAX_BONDED_DEVICES,
         },
         storage::{self, StorageError},
         BondedDevice, NfcPairingStatus, BONDED_DEVICE_STRUCT_SIZE,
@@ -549,6 +549,14 @@ mod nfc_tests {
             storage::load_primary(&read_failure),
             Err(StorageError::Read)
         );
+        assert_eq!(
+            authenticate_bonded_device_with_backend(&read_failure, &dev.mac),
+            Err(StorageError::Read)
+        );
+        assert_eq!(
+            authenticate_with_uid_backend(&read_failure, &dev.mac, &[0; 10]),
+            Err(StorageError::Read)
+        );
     }
 
     #[test]
@@ -581,6 +589,9 @@ mod nfc_tests {
         let uid = [4, 3, 2, 1, 0, 9, 8, 7, 6, 5];
         let full = storage::encode_full(&device, &uid);
         assert_eq!(storage::decode_full(&full), Some((device, uid)));
+        assert_eq!(BondedDeviceFull::from_bytes(&[0; 22]), None);
+        assert_eq!(bonded_device_mac(Some(&device)), Some(device.mac));
+        assert_eq!(bonded_device_mac(None), None);
 
         let mut flash = MemoryFlash::default();
         storage::store_device(&mut flash, &device, None).unwrap();

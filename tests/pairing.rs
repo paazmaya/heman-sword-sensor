@@ -1,6 +1,7 @@
 #[cfg(feature = "nfc")]
 mod ble_whitelist_tests {
-    use xiao_nrf52840_sword::pairing::BleConfig;
+    use xiao_nrf52840_sword::pairing::{bonded_devices_contain, record_authenticates, BleConfig};
+    use xiao_nrf52840_sword::BondedDevice;
 
     #[test]
     fn test_open_config_no_whitelist_no_mac() {
@@ -22,6 +23,24 @@ mod ble_whitelist_tests {
         let mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
         let cfg = BleConfig::bonded_only(mac);
         assert_eq!(cfg.bonded_mac.unwrap(), mac);
+    }
+
+    #[test]
+    fn record_matching_requires_active_paired_state_and_exact_mac() {
+        let mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let mut device = BondedDevice::new(mac);
+        assert!(!record_authenticates(Some(&device), &mac));
+        device.set_paired(true);
+        assert!(record_authenticates(Some(&device), &mac));
+        assert!(!record_authenticates(Some(&device), &[0; 6]));
+        device.set_active(false);
+        assert!(!record_authenticates(Some(&device), &mac));
+        assert!(!record_authenticates(None, &mac));
+        device.set_active(true);
+        assert!(bonded_devices_contain(&[device], &mac));
+        assert!(!bonded_devices_contain(&[device], &[0; 6]));
+        device.set_active(false);
+        assert!(!bonded_devices_contain(&[device], &mac));
     }
 
     #[test]

@@ -322,11 +322,7 @@ impl LedEngine {
         let phase = self.elapsed_ms % BREATHING_PERIOD_MS;
         let half = BREATHING_PERIOD_MS / 2;
         // Triangle wave oscillating smoothly between intensity 20 and 120
-        let triangle = if phase < half {
-            phase
-        } else {
-            BREATHING_PERIOD_MS - phase
-        };
+        let triangle = phase.min(BREATHING_PERIOD_MS - phase);
         let level = (20 + (triangle * 100) / half) as u8;
         let color = RgbColor::GRAYSKULL_BLUE.scale(level);
         let mut leds = [color; NUM_LEDS];

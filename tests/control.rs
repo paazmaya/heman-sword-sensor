@@ -199,6 +199,34 @@ fn api_commands_map_to_typed_led_actions_or_no_led_action() {
 }
 
 #[test]
+fn dispatch_routes_every_led_command_variant() {
+    let commands = [
+        ApiCommand::SetLedMode {
+            mode: LedControlMode::ManualOverride,
+            color: RgbColor::new(1, 2, 3),
+            duration_ms: 4,
+        },
+        ApiCommand::SetBrightness { brightness: 80 },
+        ApiCommand::TriggerAnimation {
+            animation: LedAnimation::ImpactHit,
+            duration_ms: 5,
+        },
+    ];
+    for command in commands {
+        let mut runtime = Runtime::new();
+        dispatch(&command.encode(), &mut runtime).unwrap();
+        assert_eq!(runtime.leds.len(), 1);
+        assert_eq!(
+            runtime.events,
+            [ApiEvent::CommandAck {
+                ref_opcode: command.opcode(),
+                status: ApiStatus::Ok,
+            }]
+        );
+    }
+}
+
+#[test]
 fn manual_mode_action_changes_engine_and_holds_requested_color() {
     let mut engine = LedEngine::new();
     LedAction::SetMode {

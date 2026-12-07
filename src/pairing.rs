@@ -39,10 +39,7 @@ pub fn authenticate_bonded_device(mac: &[u8; 6]) -> bool {
     #[cfg(feature = "embedded")]
     defmt::info!("🔐 Authenticating device MAC: {:?}", mac);
 
-    let authenticated = matches!(
-        read_bonded_device(),
-        Some(device) if device.mac == *mac && device.is_active() && device.is_paired()
-    );
+    let authenticated = record_authenticates(read_bonded_device().as_ref(), mac);
     #[cfg(feature = "embedded")]
     if authenticated {
         defmt::info!("✅ Authentication successful");
@@ -50,6 +47,16 @@ pub fn authenticate_bonded_device(mac: &[u8; 6]) -> bool {
         defmt::warn!("❌ Authentication failed – MAC not found or device not active/paired");
     }
     authenticated
+}
+
+/// Check whether an active, paired record matches a supplied BLE address.
+///
+/// This is pure format/state matching and is not cryptographic authentication.
+pub fn record_authenticates(device: Option<&crate::BondedDevice>, mac: &[u8; 6]) -> bool {
+    matches!(
+        device,
+        Some(device) if device.mac == *mac && device.is_active() && device.is_paired()
+    )
 }
 
 /// Outcome of evaluating an NFC UID against the single stored device record.
@@ -203,7 +210,12 @@ impl BondedDeviceFull {
 /// We read [`BONDED_DEVICE_STRUCT_SIZE`] bytes at [`FLASH_BONDED_DEVICE_START`]
 /// plus one magic byte offset.
 pub fn read_bonded_device_mac() -> Option<[u8; 6]> {
-    read_bonded_device().map(|d| d.mac)
+    bonded_device_mac(read_bonded_device().as_ref())
+}
+
+/// Extract an address from an optional bonded-device record.
+pub fn bonded_device_mac(device: Option<&BondedDevice>) -> Option<[u8; 6]> {
+    device.map(|device| device.mac)
 }
 
 /// Read the primary [`BondedDevice`] record from flash.
@@ -325,9 +337,14 @@ pub fn get_bonded_devices() -> [BondedDevice; 2] {
 
 /// Check whether `mac` matches any registered bonded device.
 pub fn is_bonded_device(mac: &[u8; 6]) -> bool {
-    get_bonded_devices()
+    bonded_devices_contain(&get_bonded_devices(), mac)
+}
+
+/// Check a fixed device slice for an exact active address match.
+pub fn bonded_devices_contain(devices: &[BondedDevice], mac: &[u8; 6]) -> bool {
+    devices
         .iter()
-        .any(|d| d.is_active() && d.mac == *mac)
+        .any(|device| device.is_active() && device.mac == *mac)
 }
 
 // ------------------------------------------------------------------

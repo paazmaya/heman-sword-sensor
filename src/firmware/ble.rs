@@ -27,6 +27,7 @@ use nrf_softdevice::{
 use static_cell::StaticCell;
 use xiao_nrf52840_sword::{
     api::{ApiEvent, TLV_PACKET_SIZE},
+    companion_api::{Capabilities, DeviceInfo, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR},
     control::{dispatch, CommandTarget, LedAction},
     get_nfc_pairing_status,
     pairing::is_valid_ble_mac,
@@ -62,6 +63,10 @@ pub(crate) struct SwordSensorService {
     /// 8-byte Q14 quaternion orientation (`[w, x, y, z]` as `i16` LE, scaled by 16384), read + notify at 20 Hz.
     #[characteristic(uuid = "6e400007-b5a3-f393-e0a9-e50e24dcca9e", read, notify)]
     orientation_data: [u8; 8],
+
+    /// 12-byte protocol, firmware, capability, and reset-status snapshot.
+    #[characteristic(uuid = "6e400008-b5a3-f393-e0a9-e50e24dcca9e", read)]
+    device_info: [u8; 12],
 }
 
 /// Top-level GATT server.
@@ -83,6 +88,24 @@ pub(crate) fn update_pairing_characteristic(server: &Server) {
         .pairing_status_set(&get_nfc_pairing_status().to_u8())
     {
         warn!("Pairing characteristic update failed: {:?}", error);
+    }
+}
+
+/// Initialize the readable protocol/capability contract for this firmware build.
+pub(crate) fn update_device_info_characteristic(server: &Server) {
+    let info = DeviceInfo {
+        protocol_major: PROTOCOL_VERSION_MAJOR,
+        protocol_minor: PROTOCOL_VERSION_MINOR,
+        firmware_major: 0,
+        firmware_minor: 1,
+        firmware_patch: 0,
+        sample_rate_hz: 20,
+        capabilities: Capabilities::new(Capabilities::LEGACY_CONTROL | Capabilities::DEVICE_INFO),
+        status_flags: 0,
+        reset_reason: 255,
+    };
+    if let Err(error) = server.swd.device_info_set(&info.encode()) {
+        warn!("Device info characteristic update failed: {:?}", error);
     }
 }
 

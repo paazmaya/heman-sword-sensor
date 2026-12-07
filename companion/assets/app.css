@@ -1,0 +1,147 @@
+:root {
+  color: #f5f8ff;
+  background: #071b33;
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+}
+
+body {
+  min-width: 20rem;
+  min-height: 100vh;
+  margin: 0;
+  background:
+    radial-gradient(circle at 50% -10%, #2057a3 0, transparent 32rem),
+    linear-gradient(160deg, #071b33, #020711);
+}
+
+main {
+  width: min(72rem, calc(100% - 2rem));
+  margin: 0 auto;
+  padding: 4rem 0;
+}
+
+.hero {
+  max-width: 46rem;
+  margin-bottom: 2rem;
+}
+
+.hero h1 {
+  margin: 0 0 0.75rem;
+  font-size: clamp(2.4rem, 8vw, 5.5rem);
+  letter-spacing: -0.06em;
+}
+
+.hero p {
+  color: #b9cae6;
+  font-size: 1.1rem;
+  line-height: 1.7;
+}
+
+.status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 1rem;
+}
+
+.status-card {
+  padding: 1.25rem;
+  border: 1px solid #284c78;
+  border-radius: 1rem;
+  background: rgb(7 27 51 / 80%);
+  box-shadow: 0 1.5rem 4rem rgb(0 0 0 / 25%);
+}
+
+.status-card h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1rem;
+}
+
+.status-card p {
+  margin: 0;
+  color: #b9cae6;
+  line-height: 1.5;
+}
+
+.status-grid .muted {
+  margin-top: 0.75rem;
+  color: #8197b8;
+  font-size: 0.85rem;
+}
+
+.warning {
+  max-width: 46rem;
+  margin: 0 0 1.25rem;
+  padding: 1rem 1.25rem;
+  border: 1px solid #d39b3f;
+  border-radius: 0.8rem;
+  color: #ffe7b8;
+  background: rgb(70 47 8 / 62%);
+}
+
+.warning.error {
+  margin-top: 1.25rem;
+  border-color: #dc6b78;
+  color: #ffd7dd;
+  background: rgb(74 17 28 / 70%);
+}
+
+.warning p {
+  margin: 0.35rem 0 0;
+}
+
+.control-panel {
+  margin-top: 1rem;
+  padding: 1.5rem;
+  border: 1px solid #284c78;
+  border-radius: 1rem;
+  background: rgb(7 27 51 / 88%);
+}
+
+.control-panel h2 {
+  margin: 0;
+}
+
+.range-control {
+  display: grid;
+  grid-template-columns: 6rem 1fr 3rem;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 1.5rem 0;
+}
+
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.button-row button {
+  padding: 0.7rem 1rem;
+  border: 1px solid #4a83bd;
+  border-radius: 0.65rem;
+  color: #edf7ff;
+  background: #12375f;
+  font: inherit;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.event-line {
+  min-height: 1.5rem;
+  margin: 1rem 0 0;
+  color: #8fd3ff;
+  font-family: ui-monospace, monospace;
+}
+
+.action {
+  margin-top: 1rem;
+  padding: 0.75rem 1rem;
+  border: 0;
+  border-radius: 0.65rem;
+  color: #071b33;
+  background: #8fd3ff;
+  font: inherit;
+  font-weight: 700;
+}

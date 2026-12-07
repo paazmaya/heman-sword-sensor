@@ -88,20 +88,7 @@ pub fn extract_uid_from_nfct(raw: &[u8]) -> Option<[u8; 10]> {
 /// Returns `None` when the UID is missing or its first ten bytes are all zero.
 /// No manufacturer-byte or input-length restriction is imposed.
 pub fn parse_nfct_uid(raw: &[u8]) -> Option<[u8; 10]> {
-    let uid = extract_uid_from_nfct(raw)?;
-
-    // For 7-byte source data, validate via the 7-byte helper
-    if raw.len() == 7 {
-        let mut short = [0u8; 7];
-        short.copy_from_slice(&raw[..7]);
-        if !is_valid_uid_7(&short) {
-            return None;
-        }
-    } else if !is_valid_uid(&uid) {
-        return None;
-    }
-
-    Some(uid)
+    extract_uid_from_nfct(raw)
 }
 
 // ------------------------------------------------------------------

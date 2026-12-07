@@ -9,9 +9,7 @@
 //! 1. Heap + Embassy init
 //! 2. I2C + IMU init
 //! 3. Softdevice enable + spawn softdevice task
-//! 4. NFCT init → 15-second NFC pairing gate
-//!    - On selection: read/register a record via SoftDevice flash
-//!    - On timeout: open or whitelist-only advertising fallback
+//! 4. Open BLE advertising starts immediately; NFC remains an optional library API
 //! 5. Spawn BLE advertising + sensor streaming tasks
 //! 6. Main loop samples the IMU and processes storage requests
 
@@ -21,11 +19,14 @@
 mod firmware;
 
 use firmware::{
-    ble::{ble_task, softdevice_task, update_pairing_characteristic, Server, SERVER},
+    ble::{
+        ble_task, softdevice_task, update_device_info_characteristic,
+        update_pairing_characteristic, Server, SERVER,
+    },
     board::{init_i2c, init_imu, read_sensor_data},
     flash::process_storage_request,
     led::led_task,
-    nfc::{pairing_gate, LOCAL_NFC_ID},
+    nfc::{nfc_monitor_task, LOCAL_NFC_ID},
 };
 
 use core::mem;
@@ -56,9 +57,8 @@ use xiao_nrf52840_sword::{
     detect_sword_gesture_with_thresholds,
     fusion::MadgwickAhrs,
     led::LedAnimation,
-    pairing::is_valid_ble_mac,
-    validate_sensor_data, SensorData, IMPACT_THRESHOLD, NFC_PAIRING_TIMEOUT_SECS,
-    SENSOR_SAMPLING_INTERVAL_MS, THRUST_THRESHOLD,
+    validate_sensor_data, SensorData, IMPACT_THRESHOLD, SENSOR_SAMPLING_INTERVAL_MS,
+    THRUST_THRESHOLD,
 };
 
 // ============================================================================
@@ -67,7 +67,7 @@ use xiao_nrf52840_sword::{
 
 bind_interrupts!(struct Irqs {
     TWISPI0 => twim::InterruptHandler<peripherals::TWISPI0>;
-    NFCT    => embassy_nrf::nfct::InterruptHandler;
+    NFCT => embassy_nrf::nfct::InterruptHandler;
 });
 
 // ============================================================================
@@ -153,15 +153,13 @@ async fn main(spawner: Spawner) {
     let i2c = init_i2c(p.TWISPI0, p.P0_07, p.P0_27);
     let mut imu = init_imu(i2c);
 
-    // --- NFCT peripheral ---
     let nfct_config = NfcConfig {
         nfcid1: NfcId::SingleSize(LOCAL_NFC_ID),
         sdd_pat: SddPat::Sdd00000,
         plat_conf: 0x00,
         protocol: SelResProtocol::Type2,
     };
-    let mut nfct = NfcT::new(p.NFCT, Irqs, &nfct_config);
-    info!("NFCT initialised (NFC Type 2 Tag)");
+    let nfct = NfcT::new(p.NFCT, Irqs, &nfct_config);
 
     // =========================================================================
     // STEP 1 – SOFTDEVICE ENABLE (enabled early so Flash::take is available)
@@ -202,37 +200,23 @@ async fn main(spawner: Spawner) {
 
     let sd: &'static mut Softdevice = Softdevice::enable(&sd_config);
     let server: &'static mut Server = SERVER.init(unwrap!(Server::new(sd)));
+    update_device_info_characteristic(server);
 
     // Softdevice event loop must run on its own task before any sd_flash operations
     spawner.spawn(unwrap!(softdevice_task(sd)));
+    spawner.spawn(unwrap!(nfc_monitor_task(nfct)));
     let mut sd_flash = SdFlash::take(sd);
 
     // =========================================================================
-    // STEP 2 – NFC PAIRING GATE (15-second window)
+    // STEP 2 – BLE advertising starts without an NFC delay
     // =========================================================================
-    info!("");
-    info!(
-        "🔌 NFC pairing gate – {} s window",
-        NFC_PAIRING_TIMEOUT_SECS
-    );
-
-    let bonded_mac = pairing_gate(&mut nfct, &mut sd_flash).await;
-
     update_pairing_characteristic(server);
-
-    info!(
-        "   BLE mode: {}",
-        if bonded_mac.filter(is_valid_ble_mac).is_some() {
-            "whitelist"
-        } else {
-            "open"
-        }
-    );
+    info!("🔌 Starting open BLE advertising immediately");
 
     // =========================================================================
     // STEP 3 – SPAWN BLE TASK
     // =========================================================================
-    spawner.spawn(unwrap!(ble_task(sd, server, bonded_mac)));
+    spawner.spawn(unwrap!(ble_task(sd, server, None)));
 
     // =========================================================================
     // STEP 4 – MAIN LOOP: 20 Hz IMU + Madgwick AHRS + runtime flash/whitelist updates
