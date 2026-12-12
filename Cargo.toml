@@ -10,7 +10,6 @@ rust-version = "1.92"
 description = "Rust firmware for Seeed XIAO nRF52840 Sense sword prop with motion sensing, BLE, and WS2812B LEDs"
 license = "MIT"
 authors = ["Juga Paazmaya <paazmaya@yahoo.com>"]
-homepage = "https://github.com/paazmaya/heman-sword-sensor"
 repository = "https://github.com/paazmaya/heman-sword-sensor"
 keywords = ["nrf52840", "embedded", "ble", "ws2812b", "imu"]
 categories = ["embedded", "no-std"]
@@ -52,10 +51,9 @@ harness = true
 
 [dependencies]
 # Core dependencies (lib-usable, std-compatible)
-embedded-hal-async = "1.0.0"
 
 [dependencies.embassy-time]
-version = "0.5.1"
+version = "0.5.2"
 default-features = false
 features = ["defmt"]
 optional = true
@@ -67,7 +65,7 @@ features = ["platform-cortex-m", "defmt", "executor-interrupt", "executor-thread
 optional = true
 
 [dependencies.embassy-sync]
-version = "0.8.0"
+version = "0.9.0"
 optional = true
 
 [dependencies.embassy-futures]
@@ -119,9 +117,9 @@ version = "0.4.2"
 optional = true
 
 # nrf-softdevice: Pure-Rust async BLE bindings for the nRF52840 S140 SoftDevice.
-# Uses git source to get embassy-sync 0.8 compatibility (aligned with our project).
 [dependencies.nrf-softdevice]
 git = "https://github.com/embassy-rs/nrf-softdevice.git"
+rev = "b0ac850c0a5a05b8a5aef4f752b48115755b8542"
 default-features = false
 features = [
   "nrf52840",
@@ -138,6 +136,7 @@ optional = true
 # S140 SoftDevice FFI bindings (Nordic's pre-compiled BLE stack for nRF52840)
 [dependencies.nrf-softdevice-s140]
 git = "https://github.com/embassy-rs/nrf-softdevice.git"
+rev = "b0ac850c0a5a05b8a5aef4f752b48115755b8542"
 optional = true
 
 [profile.release]

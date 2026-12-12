@@ -124,6 +124,24 @@ fn test_detect_upward_thrust_boundary() {
 }
 
 #[test]
+fn full_i16_motion_domain_does_not_panic_or_overflow() {
+    for x in i16::MIN..=i16::MAX {
+        let motion = classify_motion(x, x, x);
+        assert!(matches!(
+            motion,
+            MotionType::Idle
+                | MotionType::Moderate
+                | MotionType::Intense
+                | MotionType::UpwardThrust
+        ));
+
+        let data = SensorData::new(x, x, x, x, x, x);
+        assert_eq!(SensorData::from_bytes(&data.to_bytes()), data);
+        assert!(validate_sensor_data(&data));
+    }
+}
+
+#[test]
 fn test_classify_motion_idle() {
     assert_eq!(classify_motion(1, 1, 1), MotionType::Idle);
     assert_eq!(classify_motion(10, 10, 10), MotionType::Idle);

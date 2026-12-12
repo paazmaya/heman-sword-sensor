@@ -367,4 +367,28 @@ mod led_engine_tests {
             None
         );
     }
+
+    #[test]
+    fn repeated_timing_extremes_do_not_panic() {
+        let animations = [
+            LedAnimation::Off,
+            LedAnimation::IdleBreathing,
+            LedAnimation::UpwardThrust,
+            LedAnimation::DownwardSlash,
+            LedAnimation::ImpactHit,
+            LedAnimation::MotionStop,
+            LedAnimation::SolidColor(RgbColor::new(255, 255, 255)),
+        ];
+        let dt_values = [0, 1, 20, 50, u32::MAX];
+
+        for animation in animations {
+            let mut engine = LedEngine::new();
+            engine.start_animation(animation, Some(u32::MAX));
+            engine.set_brightness(255);
+            for dt in dt_values {
+                let frame = engine.tick(dt);
+                assert_eq!(frame.len(), NUM_LEDS);
+            }
+        }
+    }
 }

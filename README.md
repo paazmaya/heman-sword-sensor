@@ -1,7 +1,6 @@
 # He-Man Sword Sensor
 
 [![Rust CI](https://github.com/paazmaya/heman-sword-sensor/actions/workflows/rust-ci.yml/badge.svg)](https://github.com/paazmaya/heman-sword-sensor/actions/workflows/rust-ci.yml)
-[![codecov](https://codecov.io/gh/paazmaya/heman-sword-sensor/graph/badge.svg)](https://codecov.io/gh/paazmaya/heman-sword-sensor)
 
 Rust firmware for a **Seeed XIAO nRF52840 Sense** prop: onboard LSM6DS3TR
 motion sensing, relative orientation over BLE, and a 129-pixel WS2812B blade
@@ -63,10 +62,17 @@ RUSTDOCFLAGS='-D warnings -D missing_docs' \
 
 Open [generated API documentation](target/doc/xiao_nrf52840_sword/index.html)
 after `cargo doc`; its examples describe the actual public APIs.
-For host-library line coverage, install `cargo-tarpaulin` and run:
+
+For host-library line coverage, install the LLVM coverage and nextest tools:
 
 ```sh
-cargo tarpaulin --locked --features nfc --engine llvm --out Xml --fail-under 95
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov --locked
+cargo install cargo-nextest --locked
+cargo llvm-cov clean --workspace
+cargo llvm-cov --locked --no-report -p xiao_nrf52840_sword --features nfc --all-targets nextest
+cargo llvm-cov --locked --no-report -p heman-sword-companion --lib nextest
+cargo llvm-cov report --locked --lcov --output-path coverage/lcov.info --ignore-filename-regex 'companion/src/(app.rs|ble/browser.rs|audio/browser.rs)' --fail-under-lines 100
 ```
 
 The CI gate is **100% host-library line coverage** for the firmware and for the
@@ -74,6 +80,16 @@ companion's deterministic Rust core. Browser-only Web Bluetooth/Web Audio
 adapters are covered by build checks and remain explicit integration boundaries.
 NFC-feature tests matter: default features do not exercise all pairing paths.
 This is not branch or embedded hardware coverage.
+
+Crash resistance is tested in layers: host tests exercise complete i16 sensor
+domains, malformed wire/persistence inputs, timing extremes, queue saturation,
+and both debug/release configurations; the embedded CI job builds and checks
+the ARM ELF. These checks do not prove a physical board is crash-free. Before
+each hardware release, run a sustained smoke test covering boot, IMU read
+failure/recovery, BLE reconnect/disconnect, NFC timeout and pairing, flash
+erase/write failure, queue overflow, LED frame starvation, low battery/power
+cycling, and at least 24 hours of continuous operation with a watchdog/reset
+counter and crash-log capture.
 
 Features: default is empty; `nfc` enables host-testable NFC/pairing logic;
 `embedded` enables the ARM firmware and hardware dependencies. `std` is currently
