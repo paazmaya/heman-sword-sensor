@@ -92,7 +92,6 @@ jobs:
 
       # Send coverage and analysis results to configured SonarQube.
       - name: SonarQube Scan
-        if: ${{ vars.SONAR_HOST_URL != '' }}
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
