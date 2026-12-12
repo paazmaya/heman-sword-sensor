@@ -1,6 +1,7 @@
 # He-Man Sword Sensor
 
 [![Rust CI](https://github.com/paazmaya/heman-sword-sensor/actions/workflows/rust-ci.yml/badge.svg)](https://github.com/paazmaya/heman-sword-sensor/actions/workflows/rust-ci.yml)
+[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=paazmaya_heman-sword-sensor&metric=coverage)](https://sonarcloud.io/summary/new_code?id=paazmaya_heman-sword-sensor)
 
 Rust firmware for a **Seeed XIAO nRF52840 Sense** prop: onboard LSM6DS3TR
 motion sensing, relative orientation over BLE, and a 129-pixel WS2812B blade
