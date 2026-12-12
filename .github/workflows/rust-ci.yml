@@ -84,6 +84,7 @@ jobs:
       # Merge nextest runs into one 100%-gated LLVM LCOV report.
       - name: Generate merged LLVM LCOV
         run: |
+          mkdir -p coverage
           cargo llvm-cov clean --workspace
           cargo llvm-cov --locked --no-report -p xiao_nrf52840_sword --features nfc --all-targets nextest
           cargo llvm-cov --locked --no-report -p heman-sword-companion --lib nextest

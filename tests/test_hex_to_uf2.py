@@ -1,10 +1,6 @@
 import struct
-import sys
 import unittest
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
-import hex_to_uf2
+from scripts import hex_to_uf2
 
 
 def ihex_record(address: int, record_type: int, data: bytes = b"") -> str:

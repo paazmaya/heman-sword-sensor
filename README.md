@@ -69,6 +69,7 @@ For host-library line coverage, install the LLVM coverage and nextest tools:
 rustup component add llvm-tools-preview
 cargo install cargo-llvm-cov --locked
 cargo install cargo-nextest --locked
+mkdir -p coverage
 cargo llvm-cov clean --workspace
 cargo llvm-cov --locked --no-report -p xiao_nrf52840_sword --features nfc --all-targets nextest
 cargo llvm-cov --locked --no-report -p heman-sword-companion --lib nextest
