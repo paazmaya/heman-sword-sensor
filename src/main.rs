@@ -9,7 +9,7 @@
 //! 1. Heap + Embassy init
 //! 2. I2C + IMU init
 //! 3. Softdevice enable + spawn softdevice task
-//! 4. Open BLE advertising starts immediately; NFC remains an optional library API
+//! 4. Load the stored BLE central or wait for an NFC pairing request
 //! 5. Spawn BLE advertising + sensor streaming tasks
 //! 6. Main loop samples the IMU and processes storage requests
 
@@ -24,7 +24,7 @@ use firmware::{
         update_pairing_characteristic, Server, SERVER,
     },
     board::{init_i2c, init_imu, read_sensor_data},
-    flash::process_storage_request,
+    flash::{flash_read_bonded_device_full, process_storage_request},
     led::led_task,
     nfc::{nfc_monitor_task, LOCAL_NFC_ID},
 };
@@ -57,6 +57,7 @@ use xiao_nrf52840_sword::{
     detect_sword_gesture_with_thresholds,
     fusion::MadgwickAhrs,
     led::LedAnimation,
+    pairing::is_valid_ble_mac,
     validate_sensor_data, SensorData, IMPACT_THRESHOLD, SENSOR_SAMPLING_INTERVAL_MS,
     THRUST_THRESHOLD,
 };
@@ -208,15 +209,18 @@ async fn main(spawner: Spawner) {
     let mut sd_flash = SdFlash::take(sd);
 
     // =========================================================================
-    // STEP 2 – BLE advertising starts without an NFC delay
+    // STEP 2 – Start from the stored bond; NFC opens the first pairing window
     // =========================================================================
     update_pairing_characteristic(server);
-    info!("🔌 Starting open BLE advertising immediately");
+    let bonded_mac = flash_read_bonded_device_full()
+        .map(|(device, _uid)| device.mac)
+        .filter(is_valid_ble_mac);
+    info!("🔌 Starting secured BLE advertising");
 
     // =========================================================================
     // STEP 3 – SPAWN BLE TASK
     // =========================================================================
-    spawner.spawn(unwrap!(ble_task(sd, server, None)));
+    spawner.spawn(unwrap!(ble_task(sd, server, bonded_mac)));
 
     // =========================================================================
     // STEP 4 – MAIN LOOP: 20 Hz IMU + Madgwick AHRS + runtime flash/whitelist updates

@@ -8,6 +8,8 @@ use xiao_nrf52840_sword::{
     set_nfc_pairing_status, NfcPairingStatus,
 };
 
+use super::ble::PAIRING_REQUEST_SIGNAL;
+
 /// Local tag identifier, shared with NFCT configuration; never a reader identity.
 pub(crate) const LOCAL_NFC_ID: [u8; 4] = [0x04, 0x01, 0x02, 0x03];
 
@@ -40,6 +42,7 @@ pub(crate) async fn nfc_monitor_task(mut nfct: NfcT<'static>) {
             if parse_nfct_uid(&LOCAL_NFC_ID).is_some() {
                 store_activated_uid(&LOCAL_NFC_ID);
                 set_nfc_pairing_status(NfcPairingStatus::Success);
+                PAIRING_REQUEST_SIGNAL.signal(());
             } else {
                 set_nfc_pairing_status(NfcPairingStatus::Failed);
             }

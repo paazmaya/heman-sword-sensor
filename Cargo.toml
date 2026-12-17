@@ -127,6 +127,7 @@ features = [
   "ble-peripheral",
   "ble-gatt-server",
   "ble-gatt",
+  "ble-sec",
   "defmt",
   "critical-section-impl",
   "macros",

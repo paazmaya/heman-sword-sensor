@@ -14,13 +14,15 @@ use embassy_futures::select::{select, Either};
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal,
 };
-use embassy_time::Timer;
+use embassy_time::{with_timeout, Duration, Timer};
 use nrf_softdevice::{
     ble::{
         advertisement_builder::{
             Flag, LegacyAdvertisementBuilder, LegacyAdvertisementPayload, ServiceList,
         },
-        gatt_server, peripheral, Address, AddressType, Connection,
+        gatt_server, peripheral,
+        security::SecurityHandler,
+        Address, AddressType, Connection,
     },
     Softdevice,
 };
@@ -45,27 +47,55 @@ use xiao_nrf52840_sword::{
 #[nrf_softdevice::gatt_service(uuid = "6e400001-b5a3-f393-e0a9-e50e24dcca9e")]
 pub(crate) struct SwordSensorService {
     /// 12-byte sensor data (accel XYZ + gyro XYZ, i16 LE each), read + notify at 20 Hz.
-    #[characteristic(uuid = "6e400003-b5a3-f393-e0a9-e50e24dcca9e", read, notify)]
+    #[characteristic(
+        uuid = "6e400003-b5a3-f393-e0a9-e50e24dcca9e",
+        read,
+        notify,
+        security = "justworks"
+    )]
     sensor_data: [u8; 12],
 
     /// 1-byte pairing status code (0=Idle, 1=Scanning, 2=Auth, 3=Success, 4=Failed, 5=Timeout).
-    #[characteristic(uuid = "6e400004-b5a3-f393-e0a9-e50e24dcca9e", read, notify)]
+    #[characteristic(
+        uuid = "6e400004-b5a3-f393-e0a9-e50e24dcca9e",
+        read,
+        notify,
+        security = "justworks"
+    )]
     pairing_status: u8,
 
     /// 6-byte BLE MAC written by the mobile app during first-time pairing.
-    #[characteristic(uuid = "6e400005-b5a3-f393-e0a9-e50e24dcca9e", write)]
+    #[characteristic(
+        uuid = "6e400005-b5a3-f393-e0a9-e50e24dcca9e",
+        write,
+        security = "justworks"
+    )]
     pairing_mac: [u8; 6],
 
     /// 16-byte TLV Command/Event endpoint (`[opcode, len, payload...]`).
-    #[characteristic(uuid = "6e400006-b5a3-f393-e0a9-e50e24dcca9e", write, notify)]
+    #[characteristic(
+        uuid = "6e400006-b5a3-f393-e0a9-e50e24dcca9e",
+        write,
+        notify,
+        security = "justworks"
+    )]
     command_control: [u8; 16],
 
     /// 8-byte Q14 quaternion orientation (`[w, x, y, z]` as `i16` LE, scaled by 16384), read + notify at 20 Hz.
-    #[characteristic(uuid = "6e400007-b5a3-f393-e0a9-e50e24dcca9e", read, notify)]
+    #[characteristic(
+        uuid = "6e400007-b5a3-f393-e0a9-e50e24dcca9e",
+        read,
+        notify,
+        security = "justworks"
+    )]
     orientation_data: [u8; 8],
 
     /// 12-byte protocol, firmware, capability, and reset-status snapshot.
-    #[characteristic(uuid = "6e400008-b5a3-f393-e0a9-e50e24dcca9e", read)]
+    #[characteristic(
+        uuid = "6e400008-b5a3-f393-e0a9-e50e24dcca9e",
+        read,
+        security = "justworks"
+    )]
     device_info: [u8; 12],
 }
 
@@ -80,6 +110,9 @@ pub(crate) struct Server {
 // ============================================================================
 
 pub(crate) static SERVER: StaticCell<Server> = StaticCell::new();
+struct SwordSecurity;
+impl SecurityHandler for SwordSecurity {}
+static SWORD_SECURITY: SwordSecurity = SwordSecurity;
 
 /// Update the readable state after boot and persistence operations.
 pub(crate) fn update_pairing_characteristic(server: &Server) {
@@ -131,6 +164,7 @@ pub(crate) static STORAGE_CHANNEL: Channel<CriticalSectionRawMutex, StorageComma
 // Signal from main → ble_task to hot-reload the BLE GAP whitelist without rebooting.
 pub(crate) static WHITELIST_UPDATE_SIGNAL: Signal<CriticalSectionRawMutex, Option<[u8; 6]>> =
     Signal::new();
+pub(crate) static PAIRING_REQUEST_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// Construct the current `ApiEvent::DeviceStatus` snapshot from shared atomics.
 pub(crate) fn build_device_status_event() -> ApiEvent {
@@ -217,6 +251,7 @@ pub(crate) async fn ble_task(
     server: &'static Server,
     mut bonded_mac: Option<[u8; 6]>,
 ) {
+    let mut pairing_open = false;
     // Build advertising payload
     static ADV_DATA: LegacyAdvertisementPayload = LegacyAdvertisementBuilder::new()
         .flags(&[Flag::GeneralDiscovery, Flag::LE_Only])
@@ -240,6 +275,7 @@ pub(crate) async fn ble_task(
                 updated_mac
             );
             bonded_mac = updated_mac;
+            pairing_open = false;
         }
 
         // Only enable GAP whitelist filtering when the MAC is a real central MAC
@@ -269,7 +305,7 @@ pub(crate) async fn ble_task(
                     scan_data: &SCAN_DATA,
                 };
                 match select(
-                    peripheral::advertise_connectable(sd, adv, &config),
+                    peripheral::advertise_pairable(sd, adv, &config, &SWORD_SECURITY),
                     WHITELIST_UPDATE_SIGNAL.wait(),
                 )
                 .await
@@ -291,6 +327,20 @@ pub(crate) async fn ble_task(
                 }
             }
             None => {
+                if !pairing_open {
+                    match select(
+                        PAIRING_REQUEST_SIGNAL.wait(),
+                        WHITELIST_UPDATE_SIGNAL.wait(),
+                    )
+                    .await
+                    {
+                        Either::First(()) => pairing_open = true,
+                        Either::Second(updated_mac) => {
+                            bonded_mac = updated_mac;
+                            continue;
+                        }
+                    }
+                }
                 info!("   Open advertising (no whitelist restriction)");
                 if let Err(e) = nrf_softdevice::ble::set_whitelist(sd, &[]) {
                     warn!("Failed to clear BLE whitelist: {:?}", e);
@@ -303,15 +353,23 @@ pub(crate) async fn ble_task(
                     scan_data: &SCAN_DATA,
                 };
                 match select(
-                    peripheral::advertise_connectable(sd, adv, &config),
+                    with_timeout(
+                        Duration::from_secs(30),
+                        peripheral::advertise_pairable(sd, adv, &config, &SWORD_SECURITY),
+                    ),
                     WHITELIST_UPDATE_SIGNAL.wait(),
                 )
                 .await
                 {
-                    Either::First(Ok(c)) => c,
-                    Either::First(Err(e)) => {
+                    Either::First(Ok(Ok(c))) => c,
+                    Either::First(Ok(Err(e))) => {
                         warn!("BLE advertise error (open): {:?}", e);
                         Timer::after_millis(500).await;
+                        continue;
+                    }
+                    Either::First(Err(_)) => {
+                        warn!("BLE pairing window expired");
+                        pairing_open = false;
                         continue;
                     }
                     Either::Second(new_mac) => {
@@ -382,6 +440,9 @@ pub(crate) async fn ble_task(
         CONNECTION_EPOCH.fetch_add(1, Ordering::Relaxed);
         EVENT_CHANNEL.clear();
         STORAGE_CHANNEL.clear();
+        if bonded_mac.is_none() {
+            pairing_open = false;
+        }
     }
 }
 
