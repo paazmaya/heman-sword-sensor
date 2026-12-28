@@ -2,14 +2,16 @@
 //!
 //! ```
 //! use heman_sword_sensor::{api::ApiCommand, control::led_action, led::LedEngine};
-//! let command = ApiCommand::parse(&[2, 1, 128]).expect("valid brightness command");
+//! let command = ApiCommand::SetBrightness { brightness: 128 };
+//! let action = led_action(&command).unwrap();
 //! let mut engine = LedEngine::new();
-//! led_action(&command).expect("LED action").apply(&mut engine);
+//! action.apply(&mut engine);
 //! assert_eq!(engine.brightness(), 128);
 //! ```
 
 use crate::{
     api::{ApiCommand, ApiEvent, ApiStatus},
+    companion_api::TelemetryRate,
     led::{LedAnimation, LedControlMode, LedEngine, RgbColor},
 };
 
@@ -19,12 +21,16 @@ pub trait CommandTarget {
     fn response_capacity(&self) -> usize;
     /// Queue a LED operation, returning false without mutation when full.
     fn enqueue_led(&mut self, action: LedAction) -> bool;
-    /// Queue a clear request; its completion response is deferred to storage.
-    fn enqueue_clear(&mut self) -> bool;
     /// Apply both validated thresholds.
     fn set_thresholds(&mut self, thrust: i16, impact: i16);
+    /// Queue an operation owned by the async firmware runtime.
+    fn enqueue_runtime(&mut self, transaction_id: u16, action: RuntimeAction) -> bool;
+    /// Select telemetry decimation.
+    fn set_telemetry_rate(&mut self, rate: TelemetryRate);
+    /// Reset display orientation to the current estimate.
+    fn reset_orientation(&mut self);
     /// Snapshot applied runtime state for a GetStatus response.
-    fn status(&self) -> ApiEvent;
+    fn status(&self, transaction_id: u16) -> ApiEvent;
     /// Publish an immediate response to the current connection.
     fn respond(&mut self, event: ApiEvent);
 }
@@ -40,17 +46,18 @@ pub enum DispatchError {
 ///
 /// LED acknowledgements mean queue acceptance, not completion. Clear requests
 /// produce no immediate success response: storage must reply after erasure.
-/// Queue rejection uses the existing wire `StorageError` code.
+/// Queue rejection uses the existing wire `QueueOrStorageError` code.
 pub fn dispatch(raw: &[u8], target: &mut impl CommandTarget) -> Result<(), DispatchError> {
     if target.response_capacity() < 2 {
         return Err(DispatchError::ResponseQueueFull);
     }
-    let command = match ApiCommand::parse(raw) {
-        Ok(command) => command,
-        Err((opcode, status)) => {
+    let (transaction_id, command) = match ApiCommand::parse(raw) {
+        Ok(parsed) => parsed,
+        Err(error) => {
             target.respond(ApiEvent::CommandAck {
-                ref_opcode: opcode,
-                status,
+                transaction_id: error.transaction_id,
+                ref_opcode: error.opcode,
+                status: error.status,
             });
             return Ok(());
         }
@@ -85,28 +92,102 @@ pub fn dispatch(raw: &[u8], target: &mut impl CommandTarget) -> Result<(), Dispa
         }
         ApiCommand::GetStatus => {
             target.respond(ApiEvent::CommandAck {
+                transaction_id,
                 ref_opcode: opcode,
                 status: ApiStatus::Ok,
             });
-            target.respond(target.status());
+            target.respond(target.status(transaction_id));
             return Ok(());
         }
         ApiCommand::ClearBondedDevices => {
-            if target.enqueue_clear() {
+            if target.enqueue_runtime(transaction_id, RuntimeAction::ClearBondedDevices) {
+                return Ok(());
+            }
+            false
+        }
+        ApiCommand::RegisterApplication => {
+            if target.enqueue_runtime(transaction_id, RuntimeAction::RegisterApplication) {
+                return Ok(());
+            }
+            false
+        }
+        ApiCommand::ForgetApplication => {
+            if target.enqueue_runtime(transaction_id, RuntimeAction::ForgetApplication) {
+                return Ok(());
+            }
+            false
+        }
+        ApiCommand::SaveProfile => {
+            if target.enqueue_runtime(transaction_id, RuntimeAction::SaveProfile) {
+                return Ok(());
+            }
+            false
+        }
+        ApiCommand::ResetOrientation => {
+            target.reset_orientation();
+            true
+        }
+        ApiCommand::CalibrateImu { mode } => {
+            if target.enqueue_runtime(transaction_id, RuntimeAction::CalibrateImu { mode }) {
+                return Ok(());
+            }
+            false
+        }
+        ApiCommand::SetTelemetryRate { rate } => {
+            target.set_telemetry_rate(rate);
+            true
+        }
+        ApiCommand::RestoreDefaults => {
+            if target.enqueue_runtime(transaction_id, RuntimeAction::RestoreDefaults) {
                 return Ok(());
             }
             false
         }
     };
     target.respond(ApiEvent::CommandAck {
+        transaction_id,
         ref_opcode: opcode,
         status: if accepted {
             ApiStatus::Ok
         } else {
-            ApiStatus::StorageError
+            ApiStatus::QueueOrStorageError
         },
     });
     Ok(())
+}
+
+/// Operation that must run in the asynchronous firmware runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeAction {
+    /// Erase the BLE registration record.
+    ClearBondedDevices,
+    /// Persist onboarding completion.
+    RegisterApplication,
+    /// Clear onboarding and profile data.
+    ForgetApplication,
+    /// Persist current settings.
+    SaveProfile,
+    /// Capture stationary gyro bias.
+    CalibrateImu {
+        /// Reserved calibration mode, currently zero.
+        mode: u8,
+    },
+    /// Restore persisted runtime defaults.
+    RestoreDefaults,
+}
+
+impl RuntimeAction {
+    /// Return the stable opcode associated with this deferred action.
+    pub const fn opcode(self) -> u8 {
+        match self {
+            Self::ClearBondedDevices => crate::api::OP_CLEAR_BONDED_DEVICES,
+            Self::RegisterApplication => crate::api::OP_REGISTER_APPLICATION,
+            Self::ForgetApplication => crate::api::OP_FORGET_APPLICATION,
+            Self::SaveProfile => crate::api::OP_SAVE_PROFILE,
+            Self::CalibrateImu { .. } => crate::api::OP_CALIBRATE_IMU,
+            Self::RestoreDefaults => crate::api::OP_RESTORE_DEFAULTS,
+        }
+    }
 }
 
 /// LED operation decoded from a command or generated from a motion gesture.
@@ -184,7 +265,14 @@ pub const fn led_action(command: &ApiCommand) -> Option<LedAction> {
         }),
         ApiCommand::SetThresholds { .. }
         | ApiCommand::GetStatus
-        | ApiCommand::ClearBondedDevices => None,
+        | ApiCommand::ClearBondedDevices
+        | ApiCommand::RegisterApplication
+        | ApiCommand::ForgetApplication
+        | ApiCommand::SaveProfile
+        | ApiCommand::ResetOrientation
+        | ApiCommand::CalibrateImu { .. }
+        | ApiCommand::SetTelemetryRate { .. }
+        | ApiCommand::RestoreDefaults => None,
     }
 }
 

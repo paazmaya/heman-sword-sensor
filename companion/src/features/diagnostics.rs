@@ -1,6 +1,6 @@
 //! Display-friendly firmware diagnostic formatting.
 
-use crate::ble::protocol::{DeviceInfo, SwordEvent};
+use crate::ble::protocol::{ApiEvent, DeviceInfo};
 
 /// Format a compact protocol version string.
 pub fn protocol_version(info: DeviceInfo) -> String {
@@ -16,13 +16,13 @@ pub fn firmware_version(info: DeviceInfo) -> String {
 }
 
 /// Format an event for the on-device diagnostics log.
-pub fn event_label(event: SwordEvent) -> String {
+pub fn event_label(event: ApiEvent) -> String {
     format!("{event:?}")
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::ble::protocol::{ApiEvent, ApiStatus, Capabilities, DeviceInfo, SwordEvent};
+    use crate::ble::protocol::{ApiEvent, ApiStatus, Capabilities, DeviceInfo};
 
     use super::{event_label, firmware_version, protocol_version};
 
@@ -41,10 +41,11 @@ mod tests {
         };
         assert_eq!(protocol_version(info), "1.2");
         assert_eq!(firmware_version(info), "3.4.5");
-        let event = SwordEvent::Legacy(ApiEvent::CommandAck {
+        let event = ApiEvent::CommandAck {
+            transaction_id: 1,
             ref_opcode: 1,
             status: ApiStatus::Ok,
-        });
+        };
         assert!(event_label(event).contains("CommandAck"));
     }
 }

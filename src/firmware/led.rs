@@ -1,13 +1,17 @@
 //! Embedded led adapter. Hardware-independent contracts live in the library.
 
-use crate::{ACTIVE_LED_ANIMATION, ACTIVE_LED_BRIGHTNESS, ACTIVE_LED_MODE, LED_CMD_CHANNEL};
+use crate::{
+    ACTIVE_LED_ANIMATION, ACTIVE_LED_BRIGHTNESS, ACTIVE_LED_COLOR_B, ACTIVE_LED_COLOR_G,
+    ACTIVE_LED_COLOR_R, ACTIVE_LED_MODE, LED_CMD_CHANNEL,
+};
 use core::sync::atomic::Ordering;
 use defmt::{info, warn};
 use embassy_nrf::{
     peripherals,
     pwm::{Config as PwmConfig, Prescaler, SequenceConfig, SequencePwm, SingleSequencer},
+    wdt::WatchdogHandle,
 };
-use embassy_time::Timer;
+use embassy_time::{Duration, Ticker};
 use heman_sword_sensor::led::{
     encode_ws2812_pwm, LedControlMode, LedEngine, LED_FRAME_INTERVAL_MS, PWM_BUFFER_WORDS,
     PWM_MAX_DUTY,
@@ -18,6 +22,7 @@ use heman_sword_sensor::led::{
 pub(crate) async fn led_task(
     pwm0: embassy_nrf::Peri<'static, peripherals::PWM0>,
     led_pin: embassy_nrf::Peri<'static, peripherals::P0_02>,
+    mut watchdog: WatchdogHandle,
 ) -> ! {
     let mut pwm_config = PwmConfig::default();
     pwm_config.prescaler = Prescaler::Div1; // 16 MHz base clock
@@ -31,6 +36,7 @@ pub(crate) async fn led_task(
     let mut pwm_words = [0u16; PWM_BUFFER_WORDS];
 
     info!("💡 WS2812B LED engine initialised on P0.02 (129 pixels @ 50 Hz)");
+    let mut ticker = Ticker::every(Duration::from_millis(LED_FRAME_INTERVAL_MS as u64));
 
     loop {
         // Drain any pending LED commands before rendering the next frame
@@ -48,6 +54,10 @@ pub(crate) async fn led_task(
         );
         ACTIVE_LED_BRIGHTNESS.store(engine.brightness(), Ordering::Relaxed);
         ACTIVE_LED_ANIMATION.store(engine.current_animation().id(), Ordering::Relaxed);
+        let color = engine.manual_color();
+        ACTIVE_LED_COLOR_R.store(color.r, Ordering::Relaxed);
+        ACTIVE_LED_COLOR_G.store(color.g, Ordering::Relaxed);
+        ACTIVE_LED_COLOR_B.store(color.b, Ordering::Relaxed);
         encode_ws2812_pwm(&frame, engine.brightness(), &mut pwm_words);
 
         {
@@ -60,9 +70,9 @@ pub(crate) async fn led_task(
             {
                 warn!("PWM sequence start failed");
             }
-            // Wait for the 20 ms frame interval (50 Hz update rate).
-            // The 3136-word DMA transfer completes in ~3.9 ms, well within 20 ms.
-            Timer::after_millis(LED_FRAME_INTERVAL_MS as u64).await;
+            // Ticker is absolute, so DMA work does not add to the frame interval.
+            ticker.next().await;
+            watchdog.pet();
         }
     }
 }

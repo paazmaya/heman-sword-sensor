@@ -20,17 +20,20 @@ mod firmware;
 
 use firmware::{
     ble::{
-        ble_task, softdevice_task, update_device_info_characteristic,
+        ble_task, emit_event, softdevice_task, update_device_info_characteristic,
         update_pairing_characteristic, Server, SERVER,
     },
     board::{init_i2c, init_imu, read_sensor_data},
-    flash::{flash_read_bonded_device_full, process_storage_request},
+    flash::{
+        flash_read_bonded_device_full, flash_read_profile, process_storage_request,
+        save_runtime_profile,
+    },
     led::led_task,
     nfc::{nfc_monitor_task, LOCAL_NFC_ID},
 };
 
 use core::mem;
-use core::sync::atomic::{AtomicI16, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use defmt::{info, unwrap, warn};
 use defmt_rtt as _;
@@ -53,11 +56,14 @@ use panic_probe as _;
 // Lib re-exports
 use heman_sword_sensor::{
     api::{ApiEvent, TLV_PACKET_SIZE},
+    calibration::StationaryCalibration,
+    companion_api::CalibrationResult,
     control::LedAction as LedCommand,
     detect_sword_gesture_with_thresholds,
-    fusion::MadgwickAhrs,
-    led::LedAnimation,
+    fusion::{MadgwickAhrs, Quaternion},
+    led::{LedAnimation, LedControlMode, RgbColor},
     pairing::is_valid_ble_mac,
+    profile::FirmwareProfile,
     validate_sensor_data, SensorData, IMPACT_THRESHOLD, SENSOR_SAMPLING_INTERVAL_MS,
     THRUST_THRESHOLD,
 };
@@ -110,6 +116,32 @@ static ACTIVE_IMPACT_THRESHOLD: AtomicI16 = AtomicI16::new(IMPACT_THRESHOLD);
 static ACTIVE_LED_MODE: AtomicU8 = AtomicU8::new(0); // 0 = AutoMotion, 1 = ManualOverride
 static ACTIVE_LED_ANIMATION: AtomicU8 = AtomicU8::new(1); // 1 = IdleBreathing
 static ACTIVE_LED_BRIGHTNESS: AtomicU8 = AtomicU8::new(255);
+static ACTIVE_TELEMETRY_RATE: AtomicU8 = AtomicU8::new(1);
+static RESET_ORIENTATION_REQUESTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static ACTIVE_LED_COLOR_R: AtomicU8 = AtomicU8::new(80);
+static ACTIVE_LED_COLOR_G: AtomicU8 = AtomicU8::new(180);
+static ACTIVE_LED_COLOR_B: AtomicU8 = AtomicU8::new(255);
+static APPLICATION_REGISTERED: AtomicBool = AtomicBool::new(false);
+static CALIBRATION_VALID: AtomicBool = AtomicBool::new(false);
+static ORIENTATION_VALID: AtomicBool = AtomicBool::new(false);
+static PROFILE_DIRTY: AtomicBool = AtomicBool::new(false);
+static RESET_REASON: AtomicU8 = AtomicU8::new(255);
+static DESIRED_LED_MODE: AtomicU8 = AtomicU8::new(0);
+static DESIRED_LED_ANIMATION: AtomicU8 = AtomicU8::new(1);
+static DESIRED_LED_BRIGHTNESS: AtomicU8 = AtomicU8::new(255);
+static DESIRED_LED_COLOR_R: AtomicU8 = AtomicU8::new(80);
+static DESIRED_LED_COLOR_G: AtomicU8 = AtomicU8::new(180);
+static DESIRED_LED_COLOR_B: AtomicU8 = AtomicU8::new(255);
+static GYRO_BIAS_X: AtomicI16 = AtomicI16::new(0);
+static GYRO_BIAS_Y: AtomicI16 = AtomicI16::new(0);
+static GYRO_BIAS_Z: AtomicI16 = AtomicI16::new(0);
+static REFERENCE_ORIENTATION_W: AtomicI16 = AtomicI16::new(16384);
+static REFERENCE_ORIENTATION_X: AtomicI16 = AtomicI16::new(0);
+static REFERENCE_ORIENTATION_Y: AtomicI16 = AtomicI16::new(0);
+static REFERENCE_ORIENTATION_Z: AtomicI16 = AtomicI16::new(0);
+static CALIBRATION_REQUEST: Signal<CriticalSectionRawMutex, u16> = Signal::new();
+static GESTURE_SEQUENCE: AtomicU16 = AtomicU16::new(0);
 
 /// Enqueue a sword blade LED animation on [`LED_CMD_CHANNEL`].
 fn trigger_led_animation(anim: LedAnimation) {
@@ -121,6 +153,88 @@ fn trigger_led_animation(anim: LedAnimation) {
     }
 }
 
+/// Apply a validated profile to the live firmware state.
+pub(crate) fn apply_runtime_profile(profile: FirmwareProfile) -> bool {
+    APPLICATION_REGISTERED.store(profile.registered, Ordering::Relaxed);
+    ACTIVE_LED_MODE.store(profile.led_mode, Ordering::Relaxed);
+    ACTIVE_LED_BRIGHTNESS.store(profile.brightness, Ordering::Relaxed);
+    ACTIVE_LED_ANIMATION.store(profile.animation, Ordering::Relaxed);
+    ACTIVE_LED_COLOR_R.store(profile.color[0], Ordering::Relaxed);
+    ACTIVE_LED_COLOR_G.store(profile.color[1], Ordering::Relaxed);
+    ACTIVE_LED_COLOR_B.store(profile.color[2], Ordering::Relaxed);
+    DESIRED_LED_MODE.store(profile.led_mode, Ordering::Relaxed);
+    DESIRED_LED_ANIMATION.store(profile.animation, Ordering::Relaxed);
+    DESIRED_LED_BRIGHTNESS.store(profile.brightness, Ordering::Relaxed);
+    DESIRED_LED_COLOR_R.store(profile.color[0], Ordering::Relaxed);
+    DESIRED_LED_COLOR_G.store(profile.color[1], Ordering::Relaxed);
+    DESIRED_LED_COLOR_B.store(profile.color[2], Ordering::Relaxed);
+    ACTIVE_TELEMETRY_RATE.store(profile.telemetry_rate, Ordering::Relaxed);
+    ACTIVE_THRUST_THRESHOLD.store(profile.thrust_threshold, Ordering::Relaxed);
+    ACTIVE_IMPACT_THRESHOLD.store(profile.impact_threshold, Ordering::Relaxed);
+    CALIBRATION_VALID.store(profile.calibration_valid, Ordering::Relaxed);
+    GYRO_BIAS_X.store(profile.gyro_bias[0], Ordering::Relaxed);
+    GYRO_BIAS_Y.store(profile.gyro_bias[1], Ordering::Relaxed);
+    GYRO_BIAS_Z.store(profile.gyro_bias[2], Ordering::Relaxed);
+    ORIENTATION_VALID.store(profile.orientation_valid, Ordering::Relaxed);
+    REFERENCE_ORIENTATION_W.store(profile.reference_orientation[0], Ordering::Relaxed);
+    REFERENCE_ORIENTATION_X.store(profile.reference_orientation[1], Ordering::Relaxed);
+    REFERENCE_ORIENTATION_Y.store(profile.reference_orientation[2], Ordering::Relaxed);
+    REFERENCE_ORIENTATION_Z.store(profile.reference_orientation[3], Ordering::Relaxed);
+    PROFILE_DIRTY.store(false, Ordering::Relaxed);
+
+    let mode = if profile.led_mode == 0 {
+        LedControlMode::AutoMotion
+    } else {
+        LedControlMode::ManualOverride
+    };
+    let mut accepted = LED_CMD_CHANNEL
+        .try_send(LedCommand::SetMode {
+            mode,
+            color: RgbColor::new(profile.color[0], profile.color[1], profile.color[2]),
+            duration_ms: 0,
+        })
+        .is_ok();
+    let animation = LedAnimation::from_id(
+        profile.animation,
+        RgbColor::new(profile.color[0], profile.color[1], profile.color[2]),
+    );
+    if let Some(animation) = animation {
+        accepted &= LED_CMD_CHANNEL
+            .try_send(LedCommand::Trigger {
+                animation,
+                duration_ms: 0,
+            })
+            .is_ok();
+    }
+    accepted &= LED_CMD_CHANNEL
+        .try_send(LedCommand::SetBrightness(profile.brightness))
+        .is_ok();
+    if !accepted {
+        warn!("LED queue full while applying runtime profile");
+    }
+    accepted
+}
+
+struct CalibrationSession {
+    capture: StationaryCalibration,
+    transaction_id: u16,
+    epoch: u32,
+    started_at: Instant,
+}
+
+fn capture_reset_reason() {
+    const RESETREAS: *mut u32 = 0x4000_0400 as *mut u32;
+    // The register is retained across resets until software clears it.
+    unsafe {
+        let reason = RESETREAS.read_volatile();
+        RESETREAS.write_volatile(reason);
+        RESET_REASON.store(
+            if reason == 0 { 255 } else { reason as u8 },
+            Ordering::Relaxed,
+        );
+    }
+}
+
 // ============================================================================
 // MAIN
 // ============================================================================
@@ -128,6 +242,7 @@ fn trigger_led_animation(anim: LedAnimation) {
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     init_heap();
+    capture_reset_reason();
 
     info!("═══════════════════════════════════════════");
     info!("He-Man Sword Sensor – nRF52840 + embassy");
@@ -142,7 +257,20 @@ async fn main(spawner: Spawner) {
     embassy_nrf::interrupt::TWISPI0.set_priority(embassy_nrf::interrupt::Priority::P2);
     embassy_nrf::interrupt::NFCT.set_priority(embassy_nrf::interrupt::Priority::P2);
 
-    spawner.spawn(unwrap!(led_task(p.PWM0, p.P0_02)));
+    let mut watchdog_config = embassy_nrf::wdt::Config::default();
+    watchdog_config.timeout_ticks = 32768 * 5;
+    watchdog_config.action_during_sleep = embassy_nrf::wdt::SleepConfig::Run;
+    watchdog_config.action_during_debug_halt = embassy_nrf::wdt::HaltConfig::Run;
+    let Ok((_watchdog, [mut runtime_watchdog, led_watchdog])) =
+        embassy_nrf::wdt::Watchdog::try_new(p.WDT, watchdog_config)
+    else {
+        defmt::panic!("Watchdog configuration failed");
+    };
+    spawner.spawn(unwrap!(led_task(p.PWM0, p.P0_02, led_watchdog)));
+    if let Some(profile) = flash_read_profile() {
+        apply_runtime_profile(profile);
+        info!("Loaded persisted runtime profile");
+    }
 
     // --- I2C + IMU ---
     let _imu_power = embassy_nrf::gpio::Output::new(
@@ -215,7 +343,7 @@ async fn main(spawner: Spawner) {
     let bonded_mac = flash_read_bonded_device_full()
         .map(|(device, _uid)| device.mac)
         .filter(is_valid_ble_mac);
-    info!("🔌 Starting secured BLE advertising");
+    info!("🔌 Starting registration-aware BLE advertising");
 
     // =========================================================================
     // STEP 3 – SPAWN BLE TASK
@@ -228,17 +356,93 @@ async fn main(spawner: Spawner) {
     let mut ahrs = MadgwickAhrs::default();
     let mut ticker = Ticker::every(Duration::from_millis(SENSOR_SAMPLING_INTERVAL_MS));
     let mut previous_sample: Option<Instant> = None;
+    let mut calibration: Option<CalibrationSession> = None;
     info!("📊 Sensor + Madgwick AHRS loop running at 20 Hz");
 
     loop {
         process_storage_request(&mut sd_flash).await;
+        runtime_watchdog.pet();
         update_pairing_characteristic(server);
+        if let Some(transaction_id) = CALIBRATION_REQUEST.try_take() {
+            if calibration.is_none() {
+                let epoch = CONNECTION_EPOCH.load(Ordering::Relaxed);
+                calibration = Some(CalibrationSession {
+                    capture: StationaryCalibration::new(100, 32),
+                    transaction_id,
+                    epoch,
+                    started_at: Instant::now(),
+                });
+                emit_event(
+                    epoch,
+                    ApiEvent::CalibrationStatus {
+                        transaction_id,
+                        state: 1,
+                        result: CalibrationResult::Success,
+                    },
+                );
+            } else {
+                emit_event(
+                    CONNECTION_EPOCH.load(Ordering::Relaxed),
+                    ApiEvent::CalibrationStatus {
+                        transaction_id,
+                        state: 2,
+                        result: CalibrationResult::InvalidSensor,
+                    },
+                );
+            }
+        }
 
         // Run one iteration of 20 Hz sensor sampling + AHRS fusion + LED gesture dispatch
-        if let Some(data) = read_sensor_data(&mut imu) {
+        if let Some(mut data) = read_sensor_data(&mut imu) {
             if !validate_sensor_data(&data) {
                 warn!("⚠️  sensor out of range");
             } else {
+                if let Some(session) = calibration.as_mut() {
+                    session.capture.push(data.gyro_x, data.gyro_y, data.gyro_z);
+                }
+                let calibration_complete = calibration.as_ref().is_some_and(|session| {
+                    session.capture.sample_count() >= session.capture.required_samples()
+                });
+                if calibration_complete {
+                    let session = calibration.take().unwrap();
+                    let (result, stored) = match session.capture.finish() {
+                        Ok(bias) => {
+                            GYRO_BIAS_X.store(bias.x, Ordering::Relaxed);
+                            GYRO_BIAS_Y.store(bias.y, Ordering::Relaxed);
+                            GYRO_BIAS_Z.store(bias.z, Ordering::Relaxed);
+                            CALIBRATION_VALID.store(true, Ordering::Relaxed);
+                            PROFILE_DIRTY.store(true, Ordering::Relaxed);
+                            if save_runtime_profile(&mut sd_flash).await {
+                                (CalibrationResult::Success, true)
+                            } else {
+                                (CalibrationResult::StorageError, false)
+                            }
+                        }
+                        Err(_) => (CalibrationResult::MotionDetected, false),
+                    };
+                    emit_event(
+                        session.epoch,
+                        ApiEvent::CalibrationStatus {
+                            transaction_id: session.transaction_id,
+                            state: 2,
+                            result,
+                        },
+                    );
+                    if !stored {
+                        PROFILE_DIRTY.store(true, Ordering::Relaxed);
+                    }
+                }
+                if CALIBRATION_VALID.load(Ordering::Relaxed) {
+                    data.gyro_x = data
+                        .gyro_x
+                        .saturating_sub(GYRO_BIAS_X.load(Ordering::Relaxed));
+                    data.gyro_y = data
+                        .gyro_y
+                        .saturating_sub(GYRO_BIAS_Y.load(Ordering::Relaxed));
+                    data.gyro_z = data
+                        .gyro_z
+                        .saturating_sub(GYRO_BIAS_Z.load(Ordering::Relaxed));
+                }
                 let thrust_thresh = ACTIVE_THRUST_THRESHOLD.load(Ordering::Relaxed);
                 let impact_thresh = ACTIVE_IMPACT_THRESHOLD.load(Ordering::Relaxed);
 
@@ -251,8 +455,11 @@ async fn main(spawner: Spawner) {
                         .saturating_abs()
                         .max(data.accel_y.saturating_abs())
                         .max(data.accel_z.saturating_abs());
+                    let sequence = GESTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
                     let evt = ApiEvent::GestureEvent {
                         animation_id: gesture_anim.id(),
+                        sequence,
+                        uptime_ms: Instant::now().as_millis() as u32,
                         peak_accel: peak,
                     };
                     GESTURE_CHANNEL.signal(evt.encode());
@@ -266,12 +473,71 @@ async fn main(spawner: Spawner) {
                     });
                 previous_sample = Some(now);
                 let quat = ahrs.update_from_sensor_data_with_dt(&data, dt_seconds);
-                ORIENTATION_CHANNEL.signal(quat.to_q14_bytes());
+                if RESET_ORIENTATION_REQUESTED.swap(false, Ordering::AcqRel) {
+                    let bytes = quat.to_q14_bytes();
+                    let values = [
+                        i16::from_le_bytes([bytes[0], bytes[1]]),
+                        i16::from_le_bytes([bytes[2], bytes[3]]),
+                        i16::from_le_bytes([bytes[4], bytes[5]]),
+                        i16::from_le_bytes([bytes[6], bytes[7]]),
+                    ];
+                    REFERENCE_ORIENTATION_W.store(values[0], Ordering::Relaxed);
+                    REFERENCE_ORIENTATION_X.store(values[1], Ordering::Relaxed);
+                    REFERENCE_ORIENTATION_Y.store(values[2], Ordering::Relaxed);
+                    REFERENCE_ORIENTATION_Z.store(values[3], Ordering::Relaxed);
+                    ORIENTATION_VALID.store(true, Ordering::Relaxed);
+                    PROFILE_DIRTY.store(true, Ordering::Relaxed);
+                }
+                let display_quat = if ORIENTATION_VALID.load(Ordering::Relaxed) {
+                    let reference = Quaternion::from_q14_bytes(&[
+                        REFERENCE_ORIENTATION_W
+                            .load(Ordering::Relaxed)
+                            .to_le_bytes()[0],
+                        REFERENCE_ORIENTATION_W
+                            .load(Ordering::Relaxed)
+                            .to_le_bytes()[1],
+                        REFERENCE_ORIENTATION_X
+                            .load(Ordering::Relaxed)
+                            .to_le_bytes()[0],
+                        REFERENCE_ORIENTATION_X
+                            .load(Ordering::Relaxed)
+                            .to_le_bytes()[1],
+                        REFERENCE_ORIENTATION_Y
+                            .load(Ordering::Relaxed)
+                            .to_le_bytes()[0],
+                        REFERENCE_ORIENTATION_Y
+                            .load(Ordering::Relaxed)
+                            .to_le_bytes()[1],
+                        REFERENCE_ORIENTATION_Z
+                            .load(Ordering::Relaxed)
+                            .to_le_bytes()[0],
+                        REFERENCE_ORIENTATION_Z
+                            .load(Ordering::Relaxed)
+                            .to_le_bytes()[1],
+                    ]);
+                    reference.conjugate().multiply(quat).normalized()
+                } else {
+                    quat
+                };
+                ORIENTATION_CHANNEL.signal(display_quat.to_q14_bytes());
 
                 SENSOR_CHANNEL.signal(data);
                 info!(
                     "A:({},{},{}) G:({},{},{})",
                     data.accel_x, data.accel_y, data.accel_z, data.gyro_x, data.gyro_y, data.gyro_z
+                );
+            }
+        }
+        if let Some(session) = &calibration {
+            if Instant::now().duration_since(session.started_at).as_secs() >= 8 {
+                let session = calibration.take().unwrap();
+                emit_event(
+                    session.epoch,
+                    ApiEvent::CalibrationStatus {
+                        transaction_id: session.transaction_id,
+                        state: 2,
+                        result: CalibrationResult::InvalidSensor,
+                    },
                 );
             }
         }

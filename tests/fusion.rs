@@ -18,6 +18,20 @@ mod madgwick_fusion_tests {
     }
 
     #[test]
+    fn quaternion_conjugate_and_hamilton_product_define_relative_orientation() {
+        let reference = Quaternion::new(0.9238795, 0.0, 0.3826834, 0.0);
+        assert_eq!(
+            reference.conjugate(),
+            Quaternion::new(reference.w, 0.0, -reference.y, 0.0)
+        );
+        let relative = reference.conjugate().multiply(reference).normalized();
+        assert!((relative.w - 1.0).abs() < 1.0e-5);
+        assert!(relative.x.abs() < 1.0e-5);
+        assert!(relative.y.abs() < 1.0e-5);
+        assert!(relative.z.abs() < 1.0e-5);
+    }
+
+    #[test]
     fn test_quaternion_q14_bytes_round_trip() {
         let half_rotation = core::f32::consts::FRAC_1_SQRT_2;
         let orig = Quaternion::new(half_rotation, 0.0, half_rotation, 0.0).normalized();

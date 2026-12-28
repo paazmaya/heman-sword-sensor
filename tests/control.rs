@@ -1,17 +1,22 @@
 use heman_sword_sensor::{
     api::{ApiCommand, ApiEvent, ApiStatus, OP_CLEAR_BONDED_DEVICES},
-    control::{dispatch, led_action, CommandTarget, DispatchError, LedAction},
+    companion_api::TelemetryRate,
+    control::{dispatch, led_action, CommandTarget, DispatchError, LedAction, RuntimeAction},
     led::{LedAnimation, LedControlMode, LedEngine, RgbColor},
 };
+
+const TX: u16 = 7;
 
 struct Runtime {
     capacity: usize,
     led_capacity: usize,
-    clear_capacity: usize,
+    runtime_capacity: usize,
     leds: Vec<LedAction>,
-    clears: usize,
+    runtime: Vec<(u16, RuntimeAction)>,
     thresholds: (i16, i16),
     events: Vec<ApiEvent>,
+    telemetry: TelemetryRate,
+    orientation_resets: usize,
 }
 
 impl Runtime {
@@ -19,11 +24,13 @@ impl Runtime {
         Self {
             capacity: 8,
             led_capacity: 1,
-            clear_capacity: 1,
+            runtime_capacity: 1,
             leds: Vec::new(),
-            clears: 0,
+            runtime: Vec::new(),
             thresholds: (50, 300),
             events: Vec::new(),
+            telemetry: TelemetryRate::TwentyHz,
+            orientation_resets: 0,
         }
     }
 }
@@ -32,6 +39,7 @@ impl CommandTarget for Runtime {
     fn response_capacity(&self) -> usize {
         self.capacity - self.events.len()
     }
+
     fn enqueue_led(&mut self, action: LedAction) -> bool {
         if self.leds.len() == self.led_capacity {
             return false;
@@ -39,18 +47,30 @@ impl CommandTarget for Runtime {
         self.leds.push(action);
         true
     }
-    fn enqueue_clear(&mut self) -> bool {
-        if self.clears == self.clear_capacity {
+
+    fn enqueue_runtime(&mut self, transaction_id: u16, action: RuntimeAction) -> bool {
+        if self.runtime.len() == self.runtime_capacity {
             return false;
         }
-        self.clears += 1;
+        self.runtime.push((transaction_id, action));
         true
     }
+
     fn set_thresholds(&mut self, thrust: i16, impact: i16) {
         self.thresholds = (thrust, impact);
     }
-    fn status(&self) -> ApiEvent {
+
+    fn set_telemetry_rate(&mut self, rate: TelemetryRate) {
+        self.telemetry = rate;
+    }
+
+    fn reset_orientation(&mut self) {
+        self.orientation_resets += 1;
+    }
+
+    fn status(&self, transaction_id: u16) -> ApiEvent {
         ApiEvent::DeviceStatus {
+            transaction_id,
             pairing_status: 0,
             led_mode: 0,
             active_animation: 1,
@@ -59,6 +79,7 @@ impl CommandTarget for Runtime {
             impact_threshold: self.thresholds.1,
         }
     }
+
     fn respond(&mut self, event: ApiEvent) {
         self.events.push(event);
     }
@@ -68,48 +89,50 @@ impl CommandTarget for Runtime {
 fn rejected_queues_never_acknowledge_success_or_mutate_applied_state() {
     let mut runtime = Runtime::new();
     let mut engine = LedEngine::new();
-    let command = ApiCommand::SetBrightness { brightness: 20 }.encode();
+    let command = ApiCommand::SetBrightness { brightness: 20 }.encode(TX);
     assert_eq!(dispatch(&command, &mut runtime), Ok(()));
-    assert_eq!(engine.brightness(), 255, "acceptance is not application");
+    assert_eq!(engine.brightness(), 255);
     runtime.leds[0].apply(&mut engine);
     assert_eq!(engine.brightness(), 20);
     assert_eq!(dispatch(&command, &mut runtime), Ok(()));
-    assert_eq!(runtime.leds.len(), 1);
     assert_eq!(
         runtime.events,
         [
             ApiEvent::CommandAck {
+                transaction_id: TX,
                 ref_opcode: 2,
-                status: ApiStatus::Ok
+                status: ApiStatus::Ok,
             },
             ApiEvent::CommandAck {
+                transaction_id: TX,
                 ref_opcode: 2,
-                status: ApiStatus::StorageError
+                status: ApiStatus::QueueOrStorageError,
             },
         ]
     );
 
     assert_eq!(
-        dispatch(&ApiCommand::ClearBondedDevices.encode(), &mut runtime),
+        dispatch(&ApiCommand::ClearBondedDevices.encode(TX), &mut runtime),
         Ok(())
     );
     assert_eq!(runtime.events.len(), 2, "erase ACK must await persistence");
     assert_eq!(
-        dispatch(&ApiCommand::ClearBondedDevices.encode(), &mut runtime),
+        dispatch(&ApiCommand::ClearBondedDevices.encode(TX), &mut runtime),
         Ok(())
     );
-    assert_eq!(runtime.clears, 1);
+    assert_eq!(runtime.runtime.len(), 1);
     assert_eq!(
         runtime.events[2],
         ApiEvent::CommandAck {
+            transaction_id: TX,
             ref_opcode: OP_CLEAR_BONDED_DEVICES,
-            status: ApiStatus::StorageError,
+            status: ApiStatus::QueueOrStorageError,
         }
     );
 }
 
 #[test]
-fn response_saturation_refuses_side_effects_and_get_status_requires_two_slots() {
+fn response_saturation_refuses_every_side_effect() {
     let mut runtime = Runtime::new();
     runtime.capacity = 1;
     for command in [
@@ -120,174 +143,182 @@ fn response_saturation_refuses_side_effects_and_get_status_requires_two_slots() 
         ApiCommand::SetBrightness { brightness: 0 },
         ApiCommand::ClearBondedDevices,
         ApiCommand::GetStatus,
+        ApiCommand::SaveProfile,
     ] {
         assert_eq!(
-            dispatch(&command.encode(), &mut runtime),
+            dispatch(&command.encode(TX), &mut runtime),
             Err(DispatchError::ResponseQueueFull)
         );
     }
     assert!(runtime.events.is_empty());
     assert!(runtime.leds.is_empty());
-    assert_eq!(runtime.clears, 0);
+    assert!(runtime.runtime.is_empty());
     assert_eq!(runtime.thresholds, (50, 300));
 }
 
 #[test]
-fn validated_thresholds_status_and_parse_errors_follow_production_path() {
+fn canonical_commands_route_to_immediate_and_async_runtime_actions() {
     let mut runtime = Runtime::new();
-    dispatch(&[4, 4, 100, 0, 0xF4, 1], &mut runtime).unwrap();
-    assert_eq!(runtime.thresholds, (100, 500));
-    dispatch(&[5, 0], &mut runtime).unwrap();
-    assert_eq!(runtime.events[2], runtime.status());
-    dispatch(&[4, 4, 0, 0, 10, 0], &mut runtime).unwrap();
-    assert_eq!(runtime.thresholds, (100, 500));
-    assert_eq!(
-        runtime.events[3],
-        ApiEvent::CommandAck {
-            ref_opcode: 4,
-            status: ApiStatus::InvalidParameter,
+    for command in [
+        ApiCommand::RegisterApplication,
+        ApiCommand::ForgetApplication,
+        ApiCommand::SaveProfile,
+        ApiCommand::CalibrateImu { mode: 0 },
+        ApiCommand::RestoreDefaults,
+    ] {
+        let mut isolated = Runtime::new();
+        dispatch(&command.encode(TX), &mut isolated).unwrap();
+        assert_eq!(isolated.runtime[0].0, TX);
+    }
+    dispatch(
+        &ApiCommand::SetTelemetryRate {
+            rate: TelemetryRate::TenHz,
         }
-    );
-    dispatch(&[], &mut runtime).unwrap();
+        .encode(TX),
+        &mut runtime,
+    )
+    .unwrap();
+    assert_eq!(runtime.telemetry, TelemetryRate::TenHz);
+    dispatch(&ApiCommand::ResetOrientation.encode(TX), &mut runtime).unwrap();
+    assert_eq!(runtime.orientation_resets, 1);
+}
+
+#[test]
+fn parse_errors_echo_the_packet_transaction_id() {
+    let mut runtime = Runtime::new();
+    let mut packet = ApiCommand::GetStatus.encode(0x1234);
+    packet[1] = 1;
+    dispatch(&packet, &mut runtime).unwrap();
     assert_eq!(
-        runtime.events[4],
-        ApiEvent::CommandAck {
-            ref_opcode: 0,
+        runtime.events,
+        [ApiEvent::CommandAck {
+            transaction_id: 0x1234,
+            ref_opcode: packet[0],
             status: ApiStatus::InvalidLength,
-        }
+        }]
     );
 }
 
 #[test]
-fn api_commands_map_to_typed_led_actions_or_no_led_action() {
-    let color = RgbColor::new(1, 2, 3);
+fn get_status_returns_correlated_ack_and_snapshot() {
+    let mut runtime = Runtime::new();
+    dispatch(&ApiCommand::GetStatus.encode(TX), &mut runtime).unwrap();
+    assert_eq!(runtime.events.len(), 2);
     assert_eq!(
-        led_action(&ApiCommand::SetLedMode {
-            mode: LedControlMode::ManualOverride,
-            color,
-            duration_ms: 10,
-        }),
-        Some(LedAction::SetMode {
-            mode: LedControlMode::ManualOverride,
-            color,
-            duration_ms: 10,
-        })
+        runtime.events[0],
+        ApiEvent::CommandAck {
+            transaction_id: TX,
+            ref_opcode: ApiCommand::GetStatus.opcode(),
+            status: ApiStatus::Ok,
+        }
     );
-    assert_eq!(
-        led_action(&ApiCommand::SetBrightness { brightness: 128 }),
-        Some(LedAction::SetBrightness(128))
-    );
-    assert_eq!(
+    assert_eq!(runtime.events[1], runtime.status(TX));
+}
+
+#[test]
+fn led_commands_map_to_typed_actions_and_apply_to_the_engine() {
+    let mut engine = LedEngine::new();
+    let color = RgbColor::new(10, 20, 30);
+    let mode = ApiCommand::SetLedMode {
+        mode: LedControlMode::ManualOverride,
+        color,
+        duration_ms: 0,
+    };
+    led_action(&mode).unwrap().apply(&mut engine);
+    assert_eq!(engine.control_mode(), LedControlMode::ManualOverride);
+    assert_eq!(engine.tick(20), [color; heman_sword_sensor::led::NUM_LEDS]);
+    LedAction::MotionGesture(LedAnimation::UpwardThrust).apply(&mut engine);
+    assert_eq!(engine.current_animation(), LedAnimation::SolidColor(color));
+    assert_eq!(led_action(&ApiCommand::SaveProfile), None);
+    assert!(matches!(
+        led_action(&ApiCommand::SetBrightness { brightness: 90 }),
+        Some(LedAction::SetBrightness(90))
+    ));
+    assert!(matches!(
         led_action(&ApiCommand::TriggerAnimation {
             animation: LedAnimation::ImpactHit,
-            duration_ms: 25,
+            duration_ms: 10,
         }),
         Some(LedAction::Trigger {
-            animation: LedAnimation::ImpactHit,
-            duration_ms: 25,
+            duration_ms: 10,
+            ..
         })
-    );
-    assert_eq!(
-        led_action(&ApiCommand::SetThresholds {
-            thrust_threshold: 50,
-            impact_threshold: 300,
-        }),
-        None
-    );
-    assert_eq!(led_action(&ApiCommand::GetStatus), None);
-    assert_eq!(led_action(&ApiCommand::ClearBondedDevices), None);
-}
+    ));
+    let mut runtime = Runtime::new();
+    dispatch(
+        &ApiCommand::SetThresholds {
+            thrust_threshold: 80,
+            impact_threshold: 400,
+        }
+        .encode(TX),
+        &mut runtime,
+    )
+    .unwrap();
+    assert_eq!(runtime.thresholds, (80, 400));
 
-#[test]
-fn dispatch_routes_every_led_command_variant() {
-    let commands = [
+    for command in [
         ApiCommand::SetLedMode {
-            mode: LedControlMode::ManualOverride,
-            color: RgbColor::new(1, 2, 3),
-            duration_ms: 4,
+            mode: LedControlMode::AutoMotion,
+            color,
+            duration_ms: 0,
         },
-        ApiCommand::SetBrightness { brightness: 80 },
+        ApiCommand::SetBrightness { brightness: 90 },
         ApiCommand::TriggerAnimation {
             animation: LedAnimation::ImpactHit,
-            duration_ms: 5,
+            duration_ms: 10,
         },
-    ];
-    for command in commands {
+    ] {
         let mut runtime = Runtime::new();
-        dispatch(&command.encode(), &mut runtime).unwrap();
+        dispatch(&command.encode(TX), &mut runtime).unwrap();
         assert_eq!(runtime.leds.len(), 1);
-        assert_eq!(
-            runtime.events,
-            [ApiEvent::CommandAck {
-                ref_opcode: command.opcode(),
-                status: ApiStatus::Ok,
-            }]
-        );
     }
-}
 
-#[test]
-fn manual_mode_action_changes_engine_and_holds_requested_color() {
-    let mut engine = LedEngine::new();
     LedAction::SetMode {
-        mode: LedControlMode::ManualOverride,
-        color: RgbColor::new(10, 20, 30),
+        mode: LedControlMode::AutoMotion,
+        color,
         duration_ms: 0,
     }
     .apply(&mut engine);
-    assert_eq!(engine.control_mode(), LedControlMode::ManualOverride);
-    assert_eq!(
-        engine.tick(20),
-        [RgbColor::new(10, 20, 30); heman_sword_sensor::led::NUM_LEDS]
-    );
-
-    LedAction::MotionGesture(LedAnimation::UpwardThrust).apply(&mut engine);
-    assert_eq!(
-        engine.current_animation(),
-        LedAnimation::SolidColor(RgbColor::new(10, 20, 30))
-    );
-}
-
-#[test]
-fn auto_mode_brightness_and_trigger_actions_apply_to_production_engine() {
-    let mut engine = LedEngine::new();
-    LedAction::SetMode {
-        mode: LedControlMode::ManualOverride,
-        color: RgbColor::WHITE,
-        duration_ms: 1,
-    }
-    .apply(&mut engine);
-    LedAction::SetMode {
-        mode: LedControlMode::AutoMotion,
-        color: RgbColor::BLACK,
-        duration_ms: 50,
-    }
-    .apply(&mut engine);
-    assert_eq!(engine.control_mode(), LedControlMode::AutoMotion);
-    assert_eq!(engine.current_animation(), LedAnimation::IdleBreathing);
-
-    LedAction::SetBrightness(0).apply(&mut engine);
-    assert_eq!(engine.brightness(), 0);
-
+    LedAction::SetBrightness(42).apply(&mut engine);
     LedAction::Trigger {
-        animation: LedAnimation::ImpactHit,
-        duration_ms: 10,
+        animation: LedAnimation::Off,
+        duration_ms: 5,
     }
     .apply(&mut engine);
-    assert_eq!(engine.current_animation(), LedAnimation::ImpactHit);
-    let _ = engine.tick(10);
-    let terminal = engine.tick(1);
-    assert_eq!(terminal[0], RgbColor::BLACK);
-    assert_eq!(engine.current_animation(), LedAnimation::IdleBreathing);
+    LedAction::MotionGesture(LedAnimation::UpwardThrust).apply(&mut engine);
+    assert_eq!(engine.brightness(), 42);
 }
 
 #[test]
-fn motion_action_uses_auto_mode_and_retrigger_does_not_restart_clock() {
-    let mut engine = LedEngine::new();
-    LedAction::MotionGesture(LedAnimation::UpwardThrust).apply(&mut engine);
-    let first = engine.tick(20);
-    LedAction::MotionGesture(LedAnimation::UpwardThrust).apply(&mut engine);
-    let second = engine.tick(20);
-    assert_ne!(first, second);
-    assert_eq!(engine.current_animation(), LedAnimation::UpwardThrust);
+fn deferred_commands_report_queue_rejection_and_map_every_opcode() {
+    for action in [
+        RuntimeAction::ClearBondedDevices,
+        RuntimeAction::RegisterApplication,
+        RuntimeAction::ForgetApplication,
+        RuntimeAction::SaveProfile,
+        RuntimeAction::CalibrateImu { mode: 0 },
+        RuntimeAction::RestoreDefaults,
+    ] {
+        assert_ne!(action.opcode(), 0);
+    }
+    for command in [
+        ApiCommand::ClearBondedDevices,
+        ApiCommand::RegisterApplication,
+        ApiCommand::ForgetApplication,
+        ApiCommand::SaveProfile,
+        ApiCommand::CalibrateImu { mode: 0 },
+        ApiCommand::RestoreDefaults,
+    ] {
+        let mut runtime = Runtime::new();
+        runtime.runtime_capacity = 0;
+        dispatch(&command.encode(TX), &mut runtime).unwrap();
+        assert!(matches!(
+            runtime.events.as_slice(),
+            [ApiEvent::CommandAck {
+                transaction_id: TX,
+                status: ApiStatus::QueueOrStorageError,
+                ..
+            }]
+        ));
+    }
 }

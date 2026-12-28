@@ -5,8 +5,9 @@
 
 use crate::{
     ACTIVE_IMPACT_THRESHOLD, ACTIVE_LED_ANIMATION, ACTIVE_LED_BRIGHTNESS, ACTIVE_LED_MODE,
-    ACTIVE_THRUST_THRESHOLD, CONNECTION_EPOCH, EVENT_CHANNEL, GESTURE_CHANNEL, LED_CMD_CHANNEL,
-    ORIENTATION_CHANNEL, SENSOR_CHANNEL,
+    ACTIVE_TELEMETRY_RATE, ACTIVE_THRUST_THRESHOLD, CONNECTION_EPOCH, EVENT_CHANNEL,
+    GESTURE_CHANNEL, LED_CMD_CHANNEL, ORIENTATION_CHANNEL, RESET_ORIENTATION_REQUESTED,
+    SENSOR_CHANNEL,
 };
 use core::sync::atomic::Ordering;
 use defmt::{info, warn};
@@ -18,7 +19,7 @@ use embassy_time::{with_timeout, Duration, Timer};
 use heman_sword_sensor::{
     api::{ApiEvent, TLV_PACKET_SIZE},
     companion_api::{Capabilities, DeviceInfo, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR},
-    control::{dispatch, CommandTarget, LedAction},
+    control::{dispatch, CommandTarget, LedAction, RuntimeAction},
     get_nfc_pairing_status,
     pairing::is_valid_ble_mac,
 };
@@ -126,20 +127,50 @@ pub(crate) fn update_pairing_characteristic(server: &Server) {
 
 /// Initialize the readable protocol/capability contract for this firmware build.
 pub(crate) fn update_device_info_characteristic(server: &Server) {
-    let info = DeviceInfo {
-        protocol_major: PROTOCOL_VERSION_MAJOR,
-        protocol_minor: PROTOCOL_VERSION_MINOR,
-        firmware_major: 0,
-        firmware_minor: 1,
-        firmware_patch: 0,
-        sample_rate_hz: 20,
-        capabilities: Capabilities::new(Capabilities::LEGACY_CONTROL | Capabilities::DEVICE_INFO),
-        status_flags: 0,
-        reset_reason: 255,
-    };
+    let info = current_device_info();
     if let Err(error) = server.swd.device_info_set(&info.encode()) {
         warn!("Device info characteristic update failed: {:?}", error);
     }
+}
+
+fn current_device_info() -> DeviceInfo {
+    let reset_reason = crate::RESET_REASON.load(Ordering::Relaxed);
+    DeviceInfo {
+        protocol_major: PROTOCOL_VERSION_MAJOR,
+        protocol_minor: PROTOCOL_VERSION_MINOR,
+        firmware_major: parse_version_component(env!("CARGO_PKG_VERSION_MAJOR")),
+        firmware_minor: parse_version_component(env!("CARGO_PKG_VERSION_MINOR")),
+        firmware_patch: parse_version_component(env!("CARGO_PKG_VERSION_PATCH")),
+        sample_rate_hz: if ACTIVE_TELEMETRY_RATE.load(Ordering::Relaxed) == 0 {
+            10
+        } else {
+            20
+        },
+        capabilities: Capabilities::new(
+            Capabilities::CONTROL
+                | Capabilities::DEVICE_INFO
+                | Capabilities::CALIBRATION
+                | Capabilities::PERSISTED_PROFILE
+                | Capabilities::GESTURE_SEQUENCE
+                | Capabilities::ORIENTATION_RESET
+                | Capabilities::NFC,
+        ),
+        status_flags: (crate::APPLICATION_REGISTERED.load(Ordering::Relaxed) as u8)
+            | ((crate::CALIBRATION_VALID.load(Ordering::Relaxed) as u8) << 1)
+            | ((crate::ORIENTATION_VALID.load(Ordering::Relaxed) as u8) << 2),
+        reset_reason: if reset_reason == 0 { 255 } else { reset_reason },
+    }
+}
+
+const fn parse_version_component(version: &str) -> u8 {
+    let bytes = version.as_bytes();
+    let mut index = 0;
+    let mut value = 0_u8;
+    while index < bytes.len() {
+        value = value * 10 + (bytes[index] - b'0');
+        index += 1;
+    }
+    value
 }
 
 // ============================================================================
@@ -154,11 +185,18 @@ pub(crate) async fn softdevice_task(sd: &'static Softdevice) -> ! {
 
 /// Ordered storage requests prevent a MAC update from overtaking a bond clear.
 pub(crate) enum StorageCommand {
-    ReplaceMac { epoch: u32, mac: [u8; 6] },
-    Clear { epoch: u32 },
+    ReplaceMac {
+        epoch: u32,
+        mac: [u8; 6],
+    },
+    Runtime {
+        epoch: u32,
+        transaction_id: u16,
+        action: RuntimeAction,
+    },
 }
 
-pub(crate) static STORAGE_CHANNEL: Channel<CriticalSectionRawMutex, StorageCommand, 2> =
+pub(crate) static STORAGE_CHANNEL: Channel<CriticalSectionRawMutex, StorageCommand, 4> =
     Channel::new();
 
 // Signal from main → ble_task to hot-reload the BLE GAP whitelist without rebooting.
@@ -167,8 +205,9 @@ pub(crate) static WHITELIST_UPDATE_SIGNAL: Signal<CriticalSectionRawMutex, Optio
 pub(crate) static PAIRING_REQUEST_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// Construct the current `ApiEvent::DeviceStatus` snapshot from shared atomics.
-pub(crate) fn build_device_status_event() -> ApiEvent {
+pub(crate) fn build_device_status_event(transaction_id: u16) -> ApiEvent {
     ApiEvent::DeviceStatus {
+        transaction_id,
         pairing_status: get_nfc_pairing_status().to_u8(),
         led_mode: ACTIVE_LED_MODE.load(Ordering::Relaxed),
         active_animation: ACTIVE_LED_ANIMATION.load(Ordering::Relaxed),
@@ -201,16 +240,23 @@ impl CommandTarget for BleCommandTarget {
         let accepted = LED_CMD_CHANNEL.try_send(action).is_ok();
         if !accepted {
             warn!("LED command queue full; command rejected");
+        } else {
+            record_desired_led_action(action);
+            crate::PROFILE_DIRTY.store(true, Ordering::Relaxed);
         }
         accepted
     }
 
-    fn enqueue_clear(&mut self) -> bool {
+    fn enqueue_runtime(&mut self, transaction_id: u16, action: RuntimeAction) -> bool {
         let accepted = STORAGE_CHANNEL
-            .try_send(StorageCommand::Clear { epoch: self.epoch })
+            .try_send(StorageCommand::Runtime {
+                epoch: self.epoch,
+                transaction_id,
+                action,
+            })
             .is_ok();
         if !accepted {
-            warn!("Storage queue full; command rejected");
+            warn!("Runtime queue full; command rejected");
         }
         accepted
     }
@@ -218,14 +264,59 @@ impl CommandTarget for BleCommandTarget {
     fn set_thresholds(&mut self, thrust: i16, impact: i16) {
         ACTIVE_THRUST_THRESHOLD.store(thrust, Ordering::Relaxed);
         ACTIVE_IMPACT_THRESHOLD.store(impact, Ordering::Relaxed);
+        crate::PROFILE_DIRTY.store(true, Ordering::Relaxed);
     }
 
-    fn status(&self) -> ApiEvent {
-        build_device_status_event()
+    fn set_telemetry_rate(&mut self, rate: heman_sword_sensor::companion_api::TelemetryRate) {
+        ACTIVE_TELEMETRY_RATE.store(rate as u8, Ordering::Relaxed);
+        crate::PROFILE_DIRTY.store(true, Ordering::Relaxed);
+    }
+
+    fn reset_orientation(&mut self) {
+        RESET_ORIENTATION_REQUESTED.store(true, Ordering::Release);
+        crate::PROFILE_DIRTY.store(true, Ordering::Relaxed);
+    }
+
+    fn status(&self, transaction_id: u16) -> ApiEvent {
+        build_device_status_event(transaction_id)
     }
 
     fn respond(&mut self, event: ApiEvent) {
         emit_event(self.epoch, event);
+    }
+}
+
+fn record_desired_led_action(action: LedAction) {
+    match action {
+        LedAction::SetMode { mode, color, .. } => {
+            crate::DESIRED_LED_MODE.store(
+                u8::from(mode == heman_sword_sensor::led::LedControlMode::ManualOverride),
+                Ordering::Relaxed,
+            );
+            crate::DESIRED_LED_COLOR_R.store(color.r, Ordering::Relaxed);
+            crate::DESIRED_LED_COLOR_G.store(color.g, Ordering::Relaxed);
+            crate::DESIRED_LED_COLOR_B.store(color.b, Ordering::Relaxed);
+            crate::DESIRED_LED_ANIMATION.store(
+                if mode == heman_sword_sensor::led::LedControlMode::ManualOverride {
+                    6
+                } else {
+                    1
+                },
+                Ordering::Relaxed,
+            );
+        }
+        LedAction::SetBrightness(brightness) => {
+            crate::DESIRED_LED_BRIGHTNESS.store(brightness, Ordering::Relaxed);
+        }
+        LedAction::Trigger { animation, .. } => {
+            crate::DESIRED_LED_ANIMATION.store(animation.id(), Ordering::Relaxed);
+            if let heman_sword_sensor::led::LedAnimation::SolidColor(color) = animation {
+                crate::DESIRED_LED_COLOR_R.store(color.r, Ordering::Relaxed);
+                crate::DESIRED_LED_COLOR_G.store(color.g, Ordering::Relaxed);
+                crate::DESIRED_LED_COLOR_B.store(color.b, Ordering::Relaxed);
+            }
+        }
+        LedAction::MotionGesture(_) => {}
     }
 }
 
@@ -462,6 +553,8 @@ pub(crate) async fn stream_sensor_data_ble(
     subscriptions: &core::cell::Cell<u8>,
 ) {
     let mut previous_pairing = None;
+    let mut previous_device_info = None;
+    let mut telemetry_tick = 0_u8;
     loop {
         match select(
             EVENT_CHANNEL.receive(),
@@ -487,6 +580,12 @@ pub(crate) async fn stream_sensor_data_ble(
                 }
             }
             Either::Second(Either::First(data)) => {
+                telemetry_tick = telemetry_tick.wrapping_add(1);
+                let emit =
+                    ACTIVE_TELEMETRY_RATE.load(Ordering::Relaxed) == 1 || telemetry_tick & 1 == 0;
+                if !emit {
+                    continue;
+                }
                 let bytes = data.to_bytes();
                 if let Err(e) = server.swd.sensor_data_set(&bytes) {
                     warn!("Sensor characteristic update failed: {:?}", e);
@@ -498,6 +597,9 @@ pub(crate) async fn stream_sensor_data_ble(
                 }
             }
             Either::Second(Either::Second(Either::First(quat_bytes))) => {
+                if ACTIVE_TELEMETRY_RATE.load(Ordering::Relaxed) == 0 && telemetry_tick & 1 != 0 {
+                    continue;
+                }
                 if let Err(e) = server.swd.orientation_data_set(&quat_bytes) {
                     warn!("Orientation characteristic update failed: {:?}", e);
                 }
@@ -521,6 +623,10 @@ pub(crate) async fn stream_sensor_data_ble(
                 Ok(()) => previous_pairing = Some(pairing),
                 Err(e) => warn!("Pairing status delivery failed: {:?}", e),
             }
+        }
+        let encoded = current_device_info().encode();
+        if previous_device_info != Some(encoded) && server.swd.device_info_set(&encoded).is_ok() {
+            previous_device_info = Some(encoded);
         }
     }
 }

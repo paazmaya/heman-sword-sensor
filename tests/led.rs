@@ -1,9 +1,10 @@
 mod led_engine_tests {
     use heman_sword_sensor::led::{
-        encode_ws2812_pwm, LedAnimation, LedControlMode, LedEngine, RgbColor, BITS_PER_LED,
-        BLADE_SIDE_LEDS, DURATION_IMPACT_MS, DURATION_MOTION_STOP_MS, DURATION_SLASH_MS,
-        DURATION_THRUST_MS, LED_FRAME_INTERVAL_MS, NUM_LEDS, PWM_BUFFER_WORDS, PWM_POLARITY_BIT,
-        PWM_RESET_WORD, PWM_T0H_WORD, PWM_T1H_WORD, RESET_SLOTS, TIP_LEDS, TIP_START, WHITE_CAP,
+        encode_ws2812_pwm, estimate_frame_current_ma, limit_output_frame, LedAnimation,
+        LedControlMode, LedEngine, RgbColor, BITS_PER_LED, BLADE_SIDE_LEDS, DURATION_IMPACT_MS,
+        DURATION_MOTION_STOP_MS, DURATION_SLASH_MS, DURATION_THRUST_MS, LED_FRAME_INTERVAL_MS,
+        MAX_LED_CURRENT_MA, NUM_LEDS, PWM_BUFFER_WORDS, PWM_POLARITY_BIT, PWM_RESET_WORD,
+        PWM_T0H_WORD, PWM_T1H_WORD, RESET_SLOTS, TIP_LEDS, TIP_START, WHITE_CAP,
     };
     use heman_sword_sensor::{
         detect_sword_gesture, detect_sword_gesture_with_thresholds, SensorData, IMPACT_THRESHOLD,
@@ -270,6 +271,7 @@ mod led_engine_tests {
         let purple = RgbColor::new(180, 0, 255);
         engine.set_control_mode(LedControlMode::ManualOverride);
         engine.start_animation(LedAnimation::SolidColor(purple), None);
+        assert_eq!(engine.manual_color(), purple);
 
         // Motion gesture should be ignored while in ManualOverride
         engine.trigger_motion(LedAnimation::UpwardThrust);
@@ -390,5 +392,18 @@ mod led_engine_tests {
                 assert_eq!(frame.len(), NUM_LEDS);
             }
         }
+    }
+
+    #[test]
+    fn output_power_budget_bounds_arbitrary_full_strip_colors() {
+        let worst_requested = [RgbColor::new(255, 255, 85); NUM_LEDS];
+        let limited = limit_output_frame(&worst_requested, 255);
+        assert!(
+            estimate_frame_current_ma(&limited) <= MAX_LED_CURRENT_MA,
+            "estimated frame current: {} mA",
+            estimate_frame_current_ma(&limited)
+        );
+        assert!(limited[0].r < worst_requested[0].r);
+        assert!(limited[0].g < worst_requested[0].g);
     }
 }

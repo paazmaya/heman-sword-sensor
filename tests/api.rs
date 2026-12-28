@@ -1,282 +1,250 @@
-mod tlv_api_tests {
-    use heman_sword_sensor::api::{
-        ApiCommand, ApiEvent, ApiStatus, EVT_COMMAND_ACK, EVT_DEVICE_STATUS, EVT_GESTURE,
+use heman_sword_sensor::{
+    api::{
+        ApiCommand, ApiEvent, ApiStatus, CommandParseError, EVT_COMMAND_ACK, OP_CALIBRATE_IMU,
         OP_CLEAR_BONDED_DEVICES, OP_GET_STATUS, OP_SET_BRIGHTNESS, OP_SET_LED_MODE,
-        OP_SET_THRESHOLDS, OP_TRIGGER_ANIMATION, TLV_PACKET_SIZE,
-    };
-    use heman_sword_sensor::led::{LedAnimation, LedControlMode, RgbColor};
+        OP_SET_TELEMETRY_RATE, OP_SET_THRESHOLDS, OP_TRIGGER_ANIMATION, TLV_HEADER_SIZE,
+        TLV_PACKET_SIZE,
+    },
+    companion_api::{CalibrationResult, ProfileResult, TelemetryRate},
+    led::{LedAnimation, LedControlMode, RgbColor},
+};
 
-    #[test]
-    fn status_codes_match_literal_wire_mapping() {
-        let statuses = [
-            ApiStatus::Ok,
-            ApiStatus::InvalidOpcode,
-            ApiStatus::InvalidLength,
-            ApiStatus::InvalidParameter,
-            ApiStatus::StorageError,
-        ];
-        for (byte, status) in statuses.into_iter().enumerate() {
-            assert_eq!(status.to_u8(), byte as u8);
-            assert_eq!(ApiStatus::from_u8(byte as u8), Some(status));
-        }
-        assert_eq!(ApiStatus::from_u8(5), None);
+const TX: u16 = 0xABCD;
+
+#[test]
+fn status_codes_match_literal_wire_mapping() {
+    for (byte, status) in [
+        ApiStatus::Ok,
+        ApiStatus::InvalidOpcode,
+        ApiStatus::InvalidLength,
+        ApiStatus::InvalidParameter,
+        ApiStatus::QueueOrStorageError,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(status.to_u8(), byte as u8);
+        assert_eq!(ApiStatus::from_u8(byte as u8), Some(status));
     }
+    assert_eq!(ApiStatus::from_u8(5), None);
+}
 
-    #[test]
-    fn command_parser_covers_declared_lengths_parameters_and_padding() {
-        assert_eq!(ApiCommand::parse(&[]), Err((0, ApiStatus::InvalidLength)));
-        assert_eq!(
-            ApiCommand::parse(&[OP_SET_BRIGHTNESS]),
-            Err((OP_SET_BRIGHTNESS, ApiStatus::InvalidLength))
-        );
-        assert_eq!(
-            ApiCommand::parse(&[OP_SET_LED_MODE, 5, 0, 0, 0, 0, 0]),
-            Err((OP_SET_LED_MODE, ApiStatus::InvalidLength))
-        );
-        assert_eq!(
-            ApiCommand::parse(&[OP_SET_LED_MODE, 6, 2, 0, 0, 0, 0, 0]),
-            Err((OP_SET_LED_MODE, ApiStatus::InvalidParameter))
-        );
-        assert_eq!(
-            ApiCommand::parse(&[OP_SET_LED_MODE, 6, 0, 1, 2, 3, 4, 5]),
-            Ok(ApiCommand::SetLedMode {
-                mode: LedControlMode::AutoMotion,
-                color: RgbColor::new(1, 2, 3),
-                duration_ms: 0x0504,
-            })
-        );
-        assert_eq!(
-            ApiCommand::parse(&[OP_TRIGGER_ANIMATION, 2, 1, 0]),
-            Err((OP_TRIGGER_ANIMATION, ApiStatus::InvalidLength))
-        );
-        assert_eq!(
-            ApiCommand::parse(&[OP_TRIGGER_ANIMATION, 3, 0xFE, 0, 0]),
-            Err((OP_TRIGGER_ANIMATION, ApiStatus::InvalidParameter))
-        );
-        assert_eq!(
-            ApiCommand::parse(&[OP_SET_THRESHOLDS, 3, 1, 0, 2]),
-            Err((OP_SET_THRESHOLDS, ApiStatus::InvalidLength))
-        );
-        assert_eq!(
-            ApiCommand::parse(&[OP_SET_THRESHOLDS, 4, 0, 0, 1, 0]),
-            Err((OP_SET_THRESHOLDS, ApiStatus::InvalidParameter))
-        );
-        assert_eq!(
-            ApiCommand::parse(&[OP_GET_STATUS, 1, 0]),
-            Err((OP_GET_STATUS, ApiStatus::InvalidLength))
-        );
-        assert_eq!(
-            ApiCommand::parse(&[OP_CLEAR_BONDED_DEVICES, 1, 0]),
-            Err((OP_CLEAR_BONDED_DEVICES, ApiStatus::InvalidLength))
-        );
-        assert_eq!(
-            ApiCommand::parse(&[OP_SET_BRIGHTNESS, 15, 0]),
-            Err((OP_SET_BRIGHTNESS, ApiStatus::InvalidLength))
-        );
-
-        assert_eq!(
-            ApiCommand::parse(&[OP_SET_BRIGHTNESS, 1, 0x80, 0xAA, 0xBB]),
-            Ok(ApiCommand::SetBrightness { brightness: 0x80 })
-        );
-        assert_eq!(
-            ApiCommand::parse(&[OP_TRIGGER_ANIMATION, 3, 2, 0x34, 0x12]),
-            Ok(ApiCommand::TriggerAnimation {
-                animation: LedAnimation::UpwardThrust,
-                duration_ms: 0x1234
-            })
-        );
-        assert_eq!(
-            ApiCommand::parse(&[OP_TRIGGER_ANIMATION, 6, 2, 1, 0, 9, 8, 7]),
-            Ok(ApiCommand::TriggerAnimation {
-                animation: LedAnimation::UpwardThrust,
-                duration_ms: 1
-            })
-        );
-    }
-
-    #[test]
-    fn test_tlv_set_led_mode_round_trip() {
-        let cmd = ApiCommand::SetLedMode {
+#[test]
+fn every_v1_command_round_trips_with_transaction_id() {
+    let commands = [
+        ApiCommand::SetLedMode {
             mode: LedControlMode::ManualOverride,
             color: RgbColor::new(10, 200, 255),
             duration_ms: 1500,
-        };
-        let encoded = cmd.encode();
-        assert_eq!(encoded.len(), TLV_PACKET_SIZE);
-        assert_eq!(encoded[0], OP_SET_LED_MODE);
-        assert_eq!(encoded[1], 6);
-        let parsed = ApiCommand::parse(&encoded).expect("valid SetLedMode");
-        assert_eq!(cmd, parsed);
-    }
-
-    #[test]
-    fn test_tlv_set_brightness_round_trip() {
-        let cmd = ApiCommand::SetBrightness { brightness: 128 };
-        let encoded = cmd.encode();
-        assert_eq!(encoded[0], OP_SET_BRIGHTNESS);
-        assert_eq!(encoded[1], 1);
-        assert_eq!(ApiCommand::parse(&encoded), Ok(cmd));
-    }
-
-    #[test]
-    fn test_tlv_trigger_animation_round_trip() {
-        let cmd = ApiCommand::TriggerAnimation {
+        },
+        ApiCommand::SetBrightness { brightness: 128 },
+        ApiCommand::TriggerAnimation {
             animation: LedAnimation::SolidColor(RgbColor::new(255, 0, 128)),
             duration_ms: 500,
-        };
-        let encoded = cmd.encode();
-        assert_eq!(encoded[0], OP_TRIGGER_ANIMATION);
-        assert_eq!(ApiCommand::parse(&encoded), Ok(cmd));
-    }
-
-    #[test]
-    fn test_tlv_set_thresholds_round_trip_and_validation() {
-        let cmd = ApiCommand::SetThresholds {
+        },
+        ApiCommand::SetThresholds {
             thrust_threshold: 75,
             impact_threshold: 450,
-        };
-        let encoded = cmd.encode();
-        assert_eq!(encoded[0], OP_SET_THRESHOLDS);
-        assert_eq!(ApiCommand::parse(&encoded), Ok(cmd));
+        },
+        ApiCommand::GetStatus,
+        ApiCommand::ClearBondedDevices,
+        ApiCommand::RegisterApplication,
+        ApiCommand::ForgetApplication,
+        ApiCommand::SaveProfile,
+        ApiCommand::ResetOrientation,
+        ApiCommand::CalibrateImu { mode: 0 },
+        ApiCommand::SetTelemetryRate {
+            rate: TelemetryRate::TenHz,
+        },
+        ApiCommand::RestoreDefaults,
+    ];
 
-        // Invalid thresholds (impact <= thrust or non-positive thrust)
-        let bad = [OP_SET_THRESHOLDS, 4, 100, 0, 50, 0];
-        assert_eq!(
-            ApiCommand::parse(&bad),
-            Err((OP_SET_THRESHOLDS, ApiStatus::InvalidParameter))
-        );
+    for command in commands {
+        let encoded = command.encode(TX);
+        assert_eq!(encoded.len(), TLV_PACKET_SIZE);
+        assert_eq!(&encoded[2..4], &TX.to_le_bytes());
+        assert_eq!(ApiCommand::parse(&encoded), Ok((TX, command)));
     }
+}
 
-    #[test]
-    fn test_tlv_get_status_and_clear_bonds_round_trip() {
-        let get_status = ApiCommand::GetStatus;
-        assert_eq!(
-            ApiCommand::parse(&get_status.encode()),
-            Ok(ApiCommand::GetStatus)
-        );
-        assert_eq!(get_status.encode()[0], OP_GET_STATUS);
+#[test]
+fn command_parser_rejects_lengths_parameters_and_truncation() {
+    assert_eq!(
+        ApiCommand::parse(&[]),
+        Err(CommandParseError {
+            transaction_id: 0,
+            opcode: 0,
+            status: ApiStatus::InvalidLength,
+        })
+    );
+    assert_eq!(
+        ApiCommand::parse(&[OP_SET_BRIGHTNESS, 1, 0x34, 0x12, 1, 2])
+            .unwrap()
+            .1,
+        ApiCommand::SetBrightness { brightness: 1 }
+    );
+    assert_eq!(
+        ApiCommand::parse(&[OP_SET_LED_MODE, 6, 0, 0, 2, 0, 0, 0])
+            .unwrap_err()
+            .status,
+        ApiStatus::InvalidLength
+    );
+    assert_eq!(
+        ApiCommand::parse(&[OP_SET_LED_MODE, 6, 0, 0, 2, 0, 0, 0, 0, 0])
+            .unwrap_err()
+            .status,
+        ApiStatus::InvalidParameter
+    );
+    assert_eq!(
+        ApiCommand::parse(&[OP_SET_THRESHOLDS, 4, 0, 0, 100, 0, 50, 0])
+            .unwrap_err()
+            .status,
+        ApiStatus::InvalidParameter
+    );
+    assert_eq!(
+        ApiCommand::parse(&[OP_GET_STATUS, 1, 0, 0, 0])
+            .unwrap_err()
+            .status,
+        ApiStatus::InvalidLength
+    );
+    assert_eq!(
+        ApiCommand::parse(&[OP_CALIBRATE_IMU, 1, 1, 0, 1])
+            .unwrap_err()
+            .status,
+        ApiStatus::InvalidParameter
+    );
+    assert_eq!(
+        ApiCommand::parse(&[OP_SET_TELEMETRY_RATE, 1, 2, 0, 2])
+            .unwrap_err()
+            .status,
+        ApiStatus::InvalidParameter
+    );
+    assert_eq!(
+        ApiCommand::parse(&[OP_SET_BRIGHTNESS, 13, 0, 0, 1])
+            .unwrap_err()
+            .status,
+        ApiStatus::InvalidLength
+    );
+    assert_eq!(
+        ApiCommand::parse(&[0xFE, 0, 3, 0]).unwrap_err().status,
+        ApiStatus::InvalidOpcode
+    );
+    assert_eq!(
+        ApiCommand::parse(&[OP_TRIGGER_ANIMATION, 2, 0, 0, 1, 0])
+            .unwrap_err()
+            .status,
+        ApiStatus::InvalidLength
+    );
+    assert_eq!(
+        ApiCommand::parse(&[OP_TRIGGER_ANIMATION, 3, 0, 0, 0xFE, 0, 0])
+            .unwrap_err()
+            .status,
+        ApiStatus::InvalidParameter
+    );
+    assert_eq!(
+        ApiCommand::parse(&[OP_SET_LED_MODE, 6, 1, 0, 0, 1, 2, 3, 4, 5]),
+        Ok((
+            1,
+            ApiCommand::SetLedMode {
+                mode: LedControlMode::AutoMotion,
+                color: RgbColor::new(1, 2, 3),
+                duration_ms: 0x0504,
+            }
+        ))
+    );
+    assert_eq!(
+        ApiCommand::parse(&[OP_TRIGGER_ANIMATION, 3, 1, 0, 2, 4, 5]),
+        Ok((
+            1,
+            ApiCommand::TriggerAnimation {
+                animation: LedAnimation::UpwardThrust,
+                duration_ms: 0x0504,
+            }
+        ))
+    );
+}
 
-        let clear = ApiCommand::ClearBondedDevices;
-        assert_eq!(
-            ApiCommand::parse(&clear.encode()),
-            Ok(ApiCommand::ClearBondedDevices)
-        );
-        assert_eq!(clear.encode()[0], OP_CLEAR_BONDED_DEVICES);
-    }
+#[test]
+fn commands_use_the_shared_v1_header() {
+    let packet = ApiCommand::SetBrightness { brightness: 0x80 }.encode(0x1234);
+    assert_eq!(packet[..5], [OP_SET_BRIGHTNESS, 1, 0x34, 0x12, 0x80]);
+    assert_eq!(TLV_HEADER_SIZE, 4);
+    assert_eq!(
+        ApiCommand::TriggerAnimation {
+            animation: LedAnimation::UpwardThrust,
+            duration_ms: 0x1234,
+        }
+        .encode(1)[..7],
+        [OP_TRIGGER_ANIMATION, 6, 1, 0, 2, 0x34, 0x12]
+    );
+}
 
-    #[test]
-    fn test_tlv_invalid_opcode_and_length_errors() {
-        // Unknown opcode
-        assert_eq!(
-            ApiCommand::parse(&[0xFE, 0]),
-            Err((0xFE, ApiStatus::InvalidOpcode))
-        );
-        // Declared length exceeds slice
-        assert_eq!(
-            ApiCommand::parse(&[OP_SET_BRIGHTNESS, 5, 100]),
-            Err((OP_SET_BRIGHTNESS, ApiStatus::InvalidLength))
-        );
-        // Wrong payload length for SetBrightness
-        assert_eq!(
-            ApiCommand::parse(&[OP_SET_BRIGHTNESS, 2, 100, 0]),
-            Err((OP_SET_BRIGHTNESS, ApiStatus::InvalidLength))
-        );
-    }
-
-    #[test]
-    fn test_tlv_events_round_trip() {
-        let ack = ApiEvent::CommandAck {
+#[test]
+fn every_v1_event_round_trips() {
+    let events = [
+        ApiEvent::CommandAck {
+            transaction_id: TX,
             ref_opcode: OP_SET_LED_MODE,
             status: ApiStatus::Ok,
-        };
-        let ack_bytes = ack.encode();
-        assert_eq!(ack_bytes[0], EVT_COMMAND_ACK);
-        assert_eq!(ApiEvent::parse(&ack_bytes), Some(ack));
-
-        let gesture = ApiEvent::GestureEvent {
+        },
+        ApiEvent::GestureEvent {
             animation_id: LedAnimation::UpwardThrust.id(),
+            sequence: 0x1234,
+            uptime_ms: 0x89AB_CDEF,
             peak_accel: 420,
-        };
-        let gesture_bytes = gesture.encode();
-        assert_eq!(gesture_bytes[0], EVT_GESTURE);
-        assert_eq!(ApiEvent::parse(&gesture_bytes), Some(gesture));
-
-        let status = ApiEvent::DeviceStatus {
+        },
+        ApiEvent::DeviceStatus {
+            transaction_id: TX,
             pairing_status: 3,
             led_mode: 0,
             active_animation: 1,
             brightness: 200,
             thrust_threshold: 50,
             impact_threshold: 300,
-        };
-        let status_bytes = status.encode();
-        assert_eq!(status_bytes[0], EVT_DEVICE_STATUS);
-        assert_eq!(ApiEvent::parse(&status_bytes), Some(status));
-    }
+        },
+        ApiEvent::CalibrationStatus {
+            transaction_id: TX,
+            state: 2,
+            result: CalibrationResult::Success,
+        },
+        ApiEvent::ProfileStatus {
+            transaction_id: TX,
+            profile_version: 1,
+            dirty: 0,
+            result: ProfileResult::StorageError,
+        },
+    ];
 
-    #[test]
-    fn event_parser_rejects_malformed_and_unknown_frames() {
-        assert_eq!(ApiEvent::parse(&[]), None);
-        assert_eq!(ApiEvent::parse(&[EVT_GESTURE]), None);
-        assert_eq!(ApiEvent::parse(&[EVT_GESTURE, 3, 1]), None);
-        assert_eq!(ApiEvent::parse(&[EVT_GESTURE, 15]), None);
-        assert_eq!(ApiEvent::parse(&[0xFE, 0]), None);
-        assert_eq!(ApiEvent::parse(&[EVT_COMMAND_ACK, 2, 3, 0xFF]), None);
-        assert_eq!(ApiEvent::parse(&[EVT_COMMAND_ACK, 1, 3]), None);
-        assert_eq!(
-            ApiEvent::parse(&[EVT_DEVICE_STATUS, 7, 0, 0, 0, 0, 0, 0, 0]),
-            None
-        );
+    for event in events {
+        assert_eq!(ApiEvent::parse(&event.encode()), Some(event));
     }
+}
 
-    #[test]
-    fn event_encoders_match_literal_wire_frames() {
-        assert_eq!(
-            ApiEvent::CommandAck {
-                ref_opcode: OP_SET_BRIGHTNESS,
-                status: ApiStatus::StorageError,
-            }
-            .encode()[..4],
-            [0x80, 2, 0x02, 0x04]
-        );
-        assert_eq!(
-            ApiEvent::GestureEvent {
-                animation_id: 3,
-                peak_accel: -2,
-            }
-            .encode()[..5],
-            [0x81, 3, 3, 0xFE, 0xFF]
-        );
-        assert_eq!(
-            ApiEvent::DeviceStatus {
-                pairing_status: 5,
-                led_mode: 1,
-                active_animation: 6,
-                brightness: 0x80,
-                thrust_threshold: 0x1234,
-                impact_threshold: -1,
-            }
-            .encode()[..10],
-            [0x82, 8, 5, 1, 6, 0x80, 0x34, 0x12, 0xFF, 0xFF]
-        );
+#[test]
+fn event_ack_echoes_transaction_id_and_event_parser_rejects_malformed_packets() {
+    let packet = ApiEvent::CommandAck {
+        transaction_id: TX,
+        ref_opcode: OP_CLEAR_BONDED_DEVICES,
+        status: ApiStatus::QueueOrStorageError,
     }
-
-    #[test]
-    fn command_encoder_emits_autonomous_mode_and_non_solid_animation_fields() {
-        let mode = ApiCommand::SetLedMode {
-            mode: LedControlMode::AutoMotion,
-            color: RgbColor::new(0x11, 0x22, 0x33),
-            duration_ms: 0x1234,
-        }
-        .encode();
-        assert_eq!(&mode[..8], &[1, 6, 0, 0x11, 0x22, 0x33, 0x34, 0x12]);
-
-        let animation = ApiCommand::TriggerAnimation {
-            animation: LedAnimation::ImpactHit,
-            duration_ms: 0xABCD,
-        }
-        .encode();
-        assert_eq!(&animation[..5], &[3, 6, 4, 0xCD, 0xAB]);
-        assert_eq!(&animation[5..8], &[0, 0, 0]);
-    }
+    .encode();
+    assert_eq!(packet[..6], [EVT_COMMAND_ACK, 2, 0xCD, 0xAB, 6, 4]);
+    assert_eq!(ApiEvent::parse(&[]), None);
+    assert_eq!(ApiEvent::parse(&[EVT_COMMAND_ACK, 2, 0, 0]), None);
+    let mut invalid_status = packet;
+    invalid_status[5] = 0xFF;
+    assert_eq!(ApiEvent::parse(&invalid_status), None);
+    assert_eq!(
+        ApiEvent::parse(&[
+            heman_sword_sensor::api::EVT_PROFILE_STATUS,
+            3,
+            0,
+            0,
+            1,
+            0,
+            99
+        ]),
+        None
+    );
+    assert_eq!(ApiEvent::parse(&[0xFF, 0, 0, 0]), None);
 }

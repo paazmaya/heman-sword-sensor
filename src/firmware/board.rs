@@ -25,13 +25,13 @@ pub(crate) fn init_i2c(
 pub(crate) fn init_imu(i2c: I2cInterface<Twim<'static>>) -> LSM6DS3TR<I2cInterface<Twim<'static>>> {
     let mut imu = LSM6DS3TR::new(i2c);
     if !matches!(imu.is_reachable(), Ok(true)) {
-        defmt::panic!("LSM6DS3TR WHO_AM_I check failed");
+        warn!("LSM6DS3TR WHO_AM_I check failed; sensor will retry");
     }
     // Explicit scales match the library's raw-count conversion factors.
     imu.settings.accel = lsm6ds3tr::AccelSettings::new();
     imu.settings.gyro = lsm6ds3tr::GyroSettings::new();
     if imu.init().is_err() {
-        defmt::panic!("LSM6DS3TR configuration failed");
+        warn!("LSM6DS3TR configuration failed; sensor will retry");
     }
     info!("IMU LSM6DS3TR @ 0x6A");
     imu
@@ -56,11 +56,13 @@ pub(crate) fn read_sensor_data(
             }),
             Err(_) => {
                 warn!("gyro read failed");
+                let _ = imu.init();
                 None
             }
         },
         Err(_) => {
             warn!("accel read failed");
+            let _ = imu.init();
             None
         }
     }

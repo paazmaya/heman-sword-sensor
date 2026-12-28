@@ -4,7 +4,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use heman_sword_sensor::{
     api::ApiEvent,
-    companion_api::CompanionEvent,
+    companion_api::Capabilities,
     led::{LedAnimation, RgbColor},
 };
 use leptos::{prelude::*, task::spawn_local};
@@ -16,8 +16,8 @@ use crate::{
     },
     ble::{
         BrowserCapabilities,
-        browser::{BrowserConnection, write_command},
-        protocol::{ApiCommand, SwordEvent, SwordNotification},
+        browser::{BrowserConnection, disconnect, write_command},
+        protocol::{ApiCommand, SwordNotification},
     },
     features::diagnostics::{event_label, firmware_version, protocol_version},
     state::ConnectionState,
@@ -34,7 +34,7 @@ pub fn App() -> impl IntoView {
         .unwrap_or_default();
     let connection = RwSignal::new(ConnectionState::Disconnected);
     let device_name = RwSignal::new("No sword selected".to_owned());
-    let firmware = RwSignal::new("Legacy protocol".to_owned());
+    let firmware = RwSignal::new("No protocol information".to_owned());
     let telemetry = RwSignal::new("Waiting for sensor data".to_owned());
     let orientation = RwSignal::new([1.0_f32, 0.0, 0.0, 0.0]);
     let last_event = RwSignal::new("No command/event received".to_owned());
@@ -62,27 +62,26 @@ pub fn App() -> impl IntoView {
                 SwordNotification::PairingStatus(status) => {
                     last_event.set(format!("Registration state {status}"));
                 }
+                SwordNotification::Disconnected => {
+                    connection.set(ConnectionState::Disconnected);
+                    last_error.set("The sword disconnected".into());
+                }
+                SwordNotification::Error(error) => last_error.set(error),
                 SwordNotification::Event(event) => {
                     let mut deduper = connection_deduper.borrow_mut();
                     match event {
-                        SwordEvent::Legacy(ApiEvent::GestureEvent { animation_id, .. }) => {
-                            if let Some(effect) = effect_for_animation(animation_id) {
-                                play(effect);
-                            }
-                        }
-                        SwordEvent::Companion(CompanionEvent::GestureV2 {
+                        ApiEvent::GestureEvent {
                             animation_id,
                             sequence,
                             ..
-                        }) if deduper.accept(sequence) => {
+                        } if deduper.accept(sequence) => {
                             if let Some(effect) = effect_for_animation(animation_id) {
                                 play(effect);
                             }
                         }
-                        SwordEvent::Companion(CompanionEvent::CalibrationStatus {
-                            state: 2,
-                            result,
-                        }) => play(
+                        ApiEvent::CalibrationStatus {
+                            state: 2, result, ..
+                        } => play(
                             if result
                                 == heman_sword_sensor::companion_api::CalibrationResult::Success
                             {
@@ -101,20 +100,37 @@ pub fn App() -> impl IntoView {
             match result {
                 Ok(device) => {
                     device_name.set(device.name);
-                    firmware.set(device.info.map_or_else(
-                        || "Firmware protocol v1".to_owned(),
-                        |info| {
-                            format!(
-                                "Firmware {} · protocol {}",
-                                firmware_version(info),
-                                protocol_version(info)
-                            )
-                        },
-                    ));
-                    connection.set(ConnectionState::Ready);
-                    play(SoundEffect::Connect);
-                    if let Err(error) = write_command(&ApiCommand::GetStatus.encode()).await {
-                        last_error.set(error.to_string());
+                    let required = Capabilities::CONTROL
+                        | Capabilities::DEVICE_INFO
+                        | Capabilities::CALIBRATION
+                        | Capabilities::PERSISTED_PROFILE
+                        | Capabilities::GESTURE_SEQUENCE
+                        | Capabilities::ORIENTATION_RESET;
+                    if let Some(info) = device.info {
+                        firmware.set(format!(
+                            "Firmware {} · protocol {}",
+                            firmware_version(info),
+                            protocol_version(info)
+                        ));
+                        if info.protocol_major != 1
+                            || info.protocol_minor != 0
+                            || !info.capabilities.contains(required)
+                        {
+                            connection.set(ConnectionState::Degraded);
+                            last_error.set(
+                                "The selected sword does not expose the complete v1.0 capabilities"
+                                    .into(),
+                            );
+                            return;
+                        }
+                        connection.set(ConnectionState::Ready);
+                        play(SoundEffect::Connect);
+                        if let Err(error) = write_command(ApiCommand::GetStatus).await {
+                            last_error.set(error.to_string());
+                        }
+                    } else {
+                        connection.set(ConnectionState::Degraded);
+                        last_error.set("The selected sword has no v1.0 device information".into());
                     }
                 }
                 Err(error) => {
@@ -155,6 +171,25 @@ pub fn App() -> impl IntoView {
                         on:click=choose_device
                     >
                         "Choose sword"
+                    </button>
+                    <button
+                        class="secondary"
+                        disabled=move || matches!(
+                            connection.get(),
+                            ConnectionState::Disconnected
+                                | ConnectionState::ChoosingDevice
+                                | ConnectionState::Connecting
+                        )
+                        on:click=move |_| {
+                            if let Err(error) = disconnect() {
+                                last_error.set(error.to_string());
+                            } else {
+                                connection.set(ConnectionState::Disconnected);
+                                device_name.set("No sword selected".to_owned());
+                            }
+                        }
+                    >
+                        "Disconnect"
                     </button>
                 </article>
                 <article class="status-card">
@@ -214,9 +249,12 @@ pub fn App() -> impl IntoView {
                         on:input=move |event| {
                             let value = event_target_value(&event).parse::<u8>().unwrap_or(255);
                             brightness.set(value);
+                        }
+                        on:change=move |_| {
+                            let value = brightness.get();
                             spawn_local(async move {
                                 if let Err(error) =
-                                    write_command(&ApiCommand::SetBrightness { brightness: value }.encode()).await
+                                    write_command(ApiCommand::SetBrightness { brightness: value }).await
                                 {
                                     last_error.set(error.to_string());
                                 }
@@ -339,6 +377,80 @@ pub fn App() -> impl IntoView {
                 </div>
             </section>
 
+            <section class="control-panel" aria-labelledby="firmware-tools">
+                <div>
+                    <p class="eyebrow">"Firmware"</p>
+                    <h2 id="firmware-tools">"Calibration and persisted profile"</h2>
+                    <p class="muted">
+                        "Keep the sword stationary during calibration. Firmware-profile commands
+                        update the flash-resident settings, not only browser storage."
+                    </p>
+                </div>
+                <div class="button-row">
+                    <button
+                        disabled=move || connection.get() != ConnectionState::Ready
+                        on:click=move |_| spawn_command(
+                            ApiCommand::CalibrateImu { mode: 0 },
+                            last_error,
+                        )
+                    >
+                        "Calibrate IMU"
+                    </button>
+                    <button
+                        disabled=move || connection.get() != ConnectionState::Ready
+                        on:click=move |_| spawn_command(ApiCommand::ResetOrientation, last_error)
+                    >
+                        "Reset orientation"
+                    </button>
+                    <button
+                        disabled=move || connection.get() != ConnectionState::Ready
+                        on:click=move |_| spawn_command(ApiCommand::SaveProfile, last_error)
+                    >
+                        "Save firmware profile"
+                    </button>
+                    <button
+                        disabled=move || connection.get() != ConnectionState::Ready
+                        on:click=move |_| spawn_command(
+                            ApiCommand::SetTelemetryRate {
+                                rate: heman_sword_sensor::companion_api::TelemetryRate::TenHz,
+                            },
+                            last_error,
+                        )
+                    >
+                        "Telemetry 10 Hz"
+                    </button>
+                    <button
+                        disabled=move || connection.get() != ConnectionState::Ready
+                        on:click=move |_| spawn_command(
+                            ApiCommand::SetTelemetryRate {
+                                rate: heman_sword_sensor::companion_api::TelemetryRate::TwentyHz,
+                            },
+                            last_error,
+                        )
+                    >
+                        "Telemetry 20 Hz"
+                    </button>
+                    <button
+                        disabled=move || connection.get() != ConnectionState::Ready
+                        on:click=move |_| spawn_command(ApiCommand::RestoreDefaults, last_error)
+                    >
+                        "Restore defaults"
+                    </button>
+                    <button
+                        disabled=move || connection.get() != ConnectionState::Ready
+                        on:click=move |_| spawn_command(ApiCommand::RegisterApplication, last_error)
+                    >
+                        "Register app"
+                    </button>
+                    <button
+                        disabled=move || connection.get() != ConnectionState::Ready
+                        on:click=move |_| spawn_command(ApiCommand::ForgetApplication, last_error)
+                    >
+                        "Forget app"
+                    </button>
+                </div>
+            </section>
+
             <Show when=move || !last_error.get().is_empty()>
                 <aside class="warning error" role="alert">
                     <strong>"Last error"</strong>
@@ -351,7 +463,7 @@ pub fn App() -> impl IntoView {
 
 fn spawn_command(command: ApiCommand, error: RwSignal<String>) {
     spawn_local(async move {
-        if let Err(failure) = write_command(&command.encode()).await {
+        if let Err(failure) = write_command(command).await {
             error.set(failure.to_string());
         }
     });

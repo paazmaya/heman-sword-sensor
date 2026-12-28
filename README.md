@@ -14,7 +14,7 @@ Hardware smoke testing is still required. This is not a safety-certified prop.
 
 ## Developer quickstart
 
-Use the stable Rust toolchain selected by `rust-toolchain.toml`. Host tests need
+Use the pinned Rust toolchain selected by `rust-toolchain.toml`. Host tests need
 no board, SoftDevice image, or embedded feature. Run from the repository root:
 
 ```sh
@@ -118,16 +118,17 @@ the previous 21-byte helper format was inconsistent with firmware storage.
 | `src/firmware/flash.rs`, `led.rs`, `nfc.rs`      | Ordered storage processing, PWM output, NFC boot gate               |
 | `tests/`                                         | Host regressions and protocol/persistence scenarios                 |
 
-Boot initializes the board, IMU, SoftDevice, and GATT server, then starts open
-BLE advertising immediately. NFC monitoring runs in parallel as optional local
-tag detection; it is no longer an advertising gate and does not identify an
-authenticated phone. The legacy registration-MAC characteristic remains
-available for transition compatibility, but the live firmware does not use a
-phone MAC to whitelist reconnection.
+Boot initializes the board, IMU, SoftDevice, and GATT server. A validated
+stored registration enables whitelist advertising immediately; without one,
+NFC field activation opens a 30-second pairing window. NFC does not identify
+an authenticated phone. The registration-MAC characteristic stores a
+self-reported address for later whitelist filtering; Web Bluetooth applications
+must not treat that value or the allow-list match as identity proof.
 
-The sampling target is **20 Hz** and LED rendering is **50 Hz**, not guaranteed
-wall-clock delivery rates. Latest-value signals overwrite unread telemetry;
-responses have priority. On reconnect, latest data and queued events reset, and
+The sampling target is **20 Hz** and LED rendering uses an absolute **50 Hz**
+ticker. Notification delivery remains lossy at 10 Hz or 20 Hz. Latest-value
+signals overwrite unread telemetry; responses have priority. On reconnect,
+latest data and queued events reset, and
 a connection epoch prevents stale deferred ACK delivery. BLE notification-buffer
 overflow is logged and telemetry skipped, not delivered losslessly.
 
@@ -139,7 +140,10 @@ jerk measurements; gravity and mounting affect classification.
 Fusion estimates **relative orientation**, not position. There is no
 magnetometer-based absolute yaw reference; yaw drifts. Acceleration includes
 gravity. Do not interpret orientation or gesture output as position tracking.
-Manual LED mode suppresses motion overrides. Thrust/slash/impact effects return
+Manual LED mode suppresses motion overrides. A validated profile and stationary
+gyro calibration load from flash at boot. Runtime settings are only persisted
+after the companion issues `SaveProfile`, registration, or restore-defaults.
+Thrust/slash/impact effects return
 to breathing; MotionStop fades to black and remains Off.
 
 For a change, find the domain module above, add a focused regression under
@@ -228,12 +232,11 @@ measurements; verify with a USB power meter or bench supply.
 | Orange (255, 70, 0), full intensity              | 0.085 W (17 mA) | n/a (few pixels) | n/a            |
 | Theoretical worst case after cap (255, 255, 85)  | 0.156 W (31 mA) | 20.1 W           | 4.01 A         |
 
-- The cap takes the all-white worst case from 5.2 A to 1.7 A, which fits within a
-  2.4–3 A bank port. Thrust, slash, and impact light only part of the strip or
-  last about 100–200 ms, so they stay well under the port limit in practice.
-- The last row (every pixel at 255, 255, 85) cannot be produced by the built-in
-  effects, but a BLE `SolidColor` could. Keep `SetBrightness` below about 60 %
-  if you set bright yellow, cyan or similar colors with a high minimum channel.
+- The firmware now applies a whole-frame 2.4 A estimate after the white cap and
+  global brightness, so arbitrary BLE colors are proportionally reduced when
+  their aggregate channel sum exceeds the configured power budget.
+- The 2.4 A limit is still an estimate from the pixel rating, not a measured
+  current limiter. Verify the supply, wiring, fuse, and frame load on hardware.
 - The XIAO draws tens of mA at most and is fed from its own port, so it is not
   part of this budget.
 - **Runtime estimate** with a 16800 mAh bank (about 62 Wh at 3.7 V, 75–85 %
@@ -334,7 +337,7 @@ total is 990 µF. Place them near the strip/module power entry.
   electronics. Secure components in a soft, safe prop and avoid striking people
   or objects.
 
-## One BLE protocol contract
+## One BLE v1.0 protocol contract
 
 Advertised name: **`He-Man Sword`**.
 Service UUID: **`6e400001-b5a3-f393-e0a9-e50e24dcca9e`**.
@@ -360,9 +363,13 @@ for their platform's address representation.
 
 ### TLV commands and responses (`0006`)
 
-Every write/notification is 16 bytes: `[opcode:u8, len:u8, payload..., padding...]`.
-`len` counts payload bytes only (maximum 14) and must exactly match a length
-listed below. Truncated payloads and lengths above 14 are InvalidLength.
+Every write/notification is 16 bytes:
+`[opcode:u8, len:u8, transaction_id:u16, payload..., padding...]`.
+`len` counts payload bytes only (maximum 12) and must exactly match a length
+listed below. Truncated payloads and lengths above 12 are InvalidLength.
+The companion uses a rolling 16-bit transaction ID and serializes commands; the
+firmware echoes that ID in ACK/status events. IDs correlate packets only and
+are not credentials.
 Send zero padding; bytes outside the declared payload are ignored, not
 authenticated, and do not change the command.
 
@@ -374,6 +381,13 @@ authenticated, and do not change the command.
 | `04`   | SetThresholds      | 4              | `thrust:i16, impact:i16`; require `0 < thrust < impact` |
 | `05`   | GetStatus          | 0              | Empty; requests ACK and DeviceStatus                    |
 | `06`   | ClearBondedDevices | 0              | Empty; erase stored registration and reopen advertising |
+| `07`   | RegisterApplication| 0              | Persist onboarding completion                            |
+| `08`   | ForgetApplication  | 0              | Erase the persisted runtime profile                      |
+| `09`   | SaveProfile        | 0              | Persist current runtime settings                         |
+| `0A`   | ResetOrientation   | 0              | Use the current quaternion as display origin             |
+| `0B`   | CalibrateImu       | 1              | `mode:u8` (currently `0`)                                 |
+| `0C`   | SetTelemetryRate   | 1              | `rate:u8` (`0` = 10 Hz, `1` = 20 Hz)                     |
+| `0D`   | RestoreDefaults    | 0              | Restore and persist the default runtime profile          |
 
 Mode IDs: `0` AutoMotion, `1` ManualOverride (solid RGB).
 Animation IDs: `0` Off, `1` IdleBreathing, `2` UpwardThrust,
@@ -386,26 +400,28 @@ for every valid animation ID.
 | Opcode | Event        | Payload length | Payload in wire order                                                      |
 | ------ | ------------ | -------------- | -------------------------------------------------------------------------- |
 | `80`   | CommandAck   | 2              | `command_opcode:u8, status:u8`                                             |
-| `81`   | GestureEvent | 3              | `animation:u8, peak_accel:i16` (raw counts)                                |
+| `81`   | GestureEvent | 9              | `animation:u8, sequence:u16, uptime_ms:u32, peak_accel:i16`                 |
 | `82`   | DeviceStatus | 8              | `pairing:u8, mode:u8, animation:u8, brightness:u8, thrust:i16, impact:i16` |
+| `83`   | CalibrationStatus | 2         | `state:u8, result:u8`                                                       |
+| `84`   | ProfileStatus | 3             | `profile_version:u8, dirty:u8, result:u8`                                   |
 
 ACK status codes remain `0` Ok, `1` InvalidOpcode, `2` InvalidLength,
-`3` InvalidParam, `4` StorageError (`0x04`, also used for command-queue rejection;
-there is no Busy code). These are distinct from pairing-status codes.
+`3` InvalidParam, `4` QueueOrStorageError. These are distinct from pairing-status
+codes.
 LED ACK success means **queue acceptance**, not rendering; DeviceStatus changes
 only after the LED task applies the command. ClearBondedDevices ACK is sent
 **after erase completes**, reporting its outcome rather than queue acceptance.
 If the response queue is full, the command is logged and refused **before side
 effects**; the client must time out/retry. Notifications remain best-effort:
 serialize commands, and never treat a missing ACK as success. There is no
-transaction ID or delivery guarantee.
+delivery guarantee.
 
 Example packets (hex, each exactly 16 bytes):
 
 ```text
-GetStatus:         05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-SetBrightness 128: 02 01 80 00 00 00 00 00 00 00 00 00 00 00 00 00
-ACK brightness OK: 80 02 02 00 00 00 00 00 00 00 00 00 00 00 00 00
+GetStatus (id 1):  05 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00
+Brightness 128:    02 01 02 00 80 00 00 00 00 00 00 00 00 00 00 00
+ACK id 2 OK:       80 02 02 00 02 00 00 00 00 00 00 00 00 00 00 00
 ```
 
 ### NFC, registration, and access limitations

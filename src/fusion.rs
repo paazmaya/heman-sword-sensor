@@ -98,6 +98,21 @@ impl Quaternion {
         }
     }
 
+    /// Return the conjugate quaternion.
+    pub const fn conjugate(self) -> Self {
+        Self::new(self.w, -self.x, -self.y, -self.z)
+    }
+
+    /// Multiply this quaternion by another using Hamilton product order.
+    pub fn multiply(self, rhs: Self) -> Self {
+        Self::new(
+            self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z,
+            self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y,
+            self.w * rhs.y - self.x * rhs.z + self.y * rhs.w + self.z * rhs.x,
+            self.w * rhs.z + self.x * rhs.y - self.y * rhs.x + self.z * rhs.w,
+        )
+    }
+
     /// Normalize and serialize as eight little-endian Q14 bytes (`w, x, y, z`).
     ///
     /// Values are rounded to the nearest integer (ties away from zero) and

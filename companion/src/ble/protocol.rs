@@ -1,8 +1,8 @@
-//! Typed access to the firmware's shared BLE v1/v1.1 protocol.
+//! Typed access to the firmware's canonical BLE v1.0 protocol.
 
 pub use heman_sword_sensor::{
     api::{ApiCommand, ApiEvent, ApiStatus, TLV_PACKET_SIZE},
-    companion_api::{Capabilities, CompanionCommand, DeviceInfo, SwordEvent, TelemetryRate},
+    companion_api::{Capabilities, DeviceInfo, TelemetryRate},
 };
 
 /// GATT service UUID advertised by the firmware.
@@ -27,8 +27,12 @@ pub enum SwordNotification {
     Orientation([f32; 4]),
     /// NFC/application registration lifecycle value.
     PairingStatus(u8),
-    /// Legacy or v1.1 command/event packet.
-    Event(SwordEvent),
+    /// Canonical v1.0 command/event packet.
+    Event(ApiEvent),
+    /// The GATT server disconnected unexpectedly.
+    Disconnected,
+    /// Browser or protocol transport failure.
+    Error(String),
 }
 
 /// Decode exactly 12 little-endian raw sensor bytes.

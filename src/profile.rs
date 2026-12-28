@@ -10,7 +10,8 @@ pub const PROFILE_FLASH_SIZE: usize = 4096;
 pub const PROFILE_RECORD_SIZE: usize = 48;
 
 const MAGIC: [u8; 4] = [b'S', b'W', b'P', 1];
-const SCHEMA_VERSION: u8 = 1;
+/// Current persisted profile schema version.
+pub const SCHEMA_VERSION: u8 = 1;
 const FLAG_REGISTERED: u8 = 1 << 0;
 const FLAG_CALIBRATED: u8 = 1 << 1;
 const FLAG_ORIENTATION_VALID: u8 = 1 << 2;
@@ -126,6 +127,17 @@ impl FirmwareProfile {
             return Err(ProfileDecodeError::InvalidValue);
         }
         let flags = bytes[5];
+        let reference_orientation = read_i16_quat(&bytes[23..31]);
+        let norm_squared = reference_orientation
+            .iter()
+            .map(|value| i64::from(*value) * i64::from(*value))
+            .sum::<i64>();
+        if flags & !(FLAG_REGISTERED | FLAG_CALIBRATED | FLAG_ORIENTATION_VALID) != 0
+            || (flags & FLAG_ORIENTATION_VALID != 0
+                && !(151_000_000..=402_000_000).contains(&norm_squared))
+        {
+            return Err(ProfileDecodeError::InvalidValue);
+        }
         Ok(Self {
             registered: flags & FLAG_REGISTERED != 0,
             led_mode,
@@ -138,7 +150,7 @@ impl FirmwareProfile {
             calibration_valid: flags & FLAG_CALIBRATED != 0,
             gyro_bias: read_i16_triplet(&bytes[17..23]),
             orientation_valid: flags & FLAG_ORIENTATION_VALID != 0,
-            reference_orientation: read_i16_quat(&bytes[23..31]),
+            reference_orientation,
         })
     }
 }
@@ -235,6 +247,25 @@ mod tests {
 
         let mut record = FirmwareProfile::default().encode();
         record[6] = 2;
+        let crc = crc16_ccitt(&record[..34]);
+        record[34..36].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            FirmwareProfile::decode(&record),
+            Err(ProfileDecodeError::InvalidValue)
+        );
+
+        let mut record = FirmwareProfile::default().encode();
+        record[5] |= 1 << 7;
+        let crc = crc16_ccitt(&record[..34]);
+        record[34..36].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            FirmwareProfile::decode(&record),
+            Err(ProfileDecodeError::InvalidValue)
+        );
+
+        let mut record = FirmwareProfile::default().encode();
+        record[5] |= 1 << 2;
+        record[23..31].fill(0);
         let crc = crc16_ccitt(&record[..34]);
         record[34..36].copy_from_slice(&crc.to_le_bytes());
         assert_eq!(

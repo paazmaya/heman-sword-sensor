@@ -38,6 +38,11 @@ pub const PWM_RESET_WORD: u16 = PWM_POLARITY_BIT;
 /// strip spec; capping it at a third limits an all-white frame to about 13 mA per pixel
 /// (about 1.7 A for 129 pixels).
 pub const WHITE_CAP: u8 = 85;
+/// Maximum estimated total LED current for one output frame at 5 V.
+pub const MAX_LED_CURRENT_MA: u32 = 2_400;
+/// Channel-sum budget corresponding to [`MAX_LED_CURRENT_MA`] at 40 mA for a
+/// full-white pixel (765 channel units).
+pub const MAX_FRAME_CHANNEL_SUM: u32 = MAX_LED_CURRENT_MA * 765 / 40;
 
 /// Default upward thrust animation duration (200 ms).
 pub const DURATION_THRUST_MS: u32 = 200;
@@ -181,6 +186,7 @@ pub enum LedControlMode {
 pub struct LedEngine {
     active: LedAnimation,
     mode: LedControlMode,
+    manual_color: RgbColor,
     elapsed_ms: u32,
     duration_ms: Option<u32>,
     brightness: u8,
@@ -199,6 +205,7 @@ impl LedEngine {
         Self {
             active: LedAnimation::IdleBreathing,
             mode: LedControlMode::AutoMotion,
+            manual_color: RgbColor::GRAYSKULL_BLUE,
             elapsed_ms: 0,
             duration_ms: None,
             brightness: 255,
@@ -226,6 +233,11 @@ impl LedEngine {
         self.brightness
     }
 
+    /// Return the last manual color selected by the client.
+    pub const fn manual_color(&self) -> RgbColor {
+        self.manual_color
+    }
+
     /// Set global master brightness (`0..=255`).
     pub fn set_brightness(&mut self, brightness: u8) {
         self.brightness = brightness;
@@ -249,6 +261,9 @@ impl LedEngine {
     ///
     /// If `duration_ms` is `Some(0)`, the animation's default duration is used.
     pub fn start_animation(&mut self, anim: LedAnimation, duration_ms: Option<u32>) {
+        if let LedAnimation::SolidColor(color) = anim {
+            self.manual_color = color;
+        }
         self.active = anim;
         self.elapsed_ms = 0;
         self.duration_ms = match duration_ms {
@@ -412,16 +427,16 @@ fn clear_tip(leds: &mut [RgbColor; NUM_LEDS]) {
 /// Encode an `NUM_LEDS` RGB frame into nRF52840 `SequencePwm` 16-bit duty words.
 ///
 /// - WS2812B expects **GRB** byte order, MSB first (24 bits per pixel).
-/// - Caps each pixel's white component at [`WHITE_CAP`], then applies global `brightness` (`0..=255`) scaling before encoding.
+/// - Applies white/brightness limits and a whole-frame 2.4 A power budget before encoding.
 /// - Appends [`RESET_SLOTS`] words of [`PWM_RESET_WORD`] (`0x8000`) for the ≥50 µs latch.
 pub fn encode_ws2812_pwm(
     leds: &[RgbColor; NUM_LEDS],
     brightness: u8,
     out: &mut [u16; PWM_BUFFER_WORDS],
 ) {
+    let limited = limit_output_frame(leds, brightness);
     let mut word_idx = 0usize;
-    for pixel in leds.iter() {
-        let scaled = pixel.limit_white(WHITE_CAP).scale(brightness);
+    for scaled in limited {
         let grb = [scaled.g, scaled.r, scaled.b];
         for byte in grb {
             for bit in (0..8).rev() {
@@ -435,4 +450,30 @@ pub fn encode_ws2812_pwm(
         out[word_idx] = PWM_RESET_WORD;
         word_idx += 1;
     }
+}
+
+/// Apply per-pixel white limits, global brightness, and an aggregate frame-current ceiling.
+pub fn limit_output_frame(leds: &[RgbColor; NUM_LEDS], brightness: u8) -> [RgbColor; NUM_LEDS] {
+    let mut output = [RgbColor::BLACK; NUM_LEDS];
+    let mut channel_sum = 0_u32;
+    for (target, pixel) in output.iter_mut().zip(leds) {
+        *target = pixel.limit_white(WHITE_CAP).scale(brightness);
+        channel_sum += u32::from(target.r) + u32::from(target.g) + u32::from(target.b);
+    }
+    if channel_sum > MAX_FRAME_CHANNEL_SUM {
+        let scale = ((MAX_FRAME_CHANNEL_SUM * 255) / channel_sum).min(255) as u8;
+        for pixel in &mut output {
+            *pixel = pixel.scale(scale);
+        }
+    }
+    output
+}
+
+/// Estimate frame current from the 0.2 W full-white pixel rating.
+pub fn estimate_frame_current_ma(frame: &[RgbColor; NUM_LEDS]) -> u32 {
+    let channel_sum = frame
+        .iter()
+        .map(|pixel| u32::from(pixel.r) + u32::from(pixel.g) + u32::from(pixel.b))
+        .sum::<u32>();
+    (channel_sum * 40).div_ceil(765)
 }
