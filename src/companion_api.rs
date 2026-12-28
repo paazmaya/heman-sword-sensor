@@ -1,9 +1,9 @@
-//! Shared v1.0 device information and companion operation result types.
+//! Shared device information and companion operation result types.
 
 /// Current protocol major version.
 pub const PROTOCOL_VERSION_MAJOR: u8 = 1;
 /// Current protocol minor version.
-pub const PROTOCOL_VERSION_MINOR: u8 = 0;
+pub const PROTOCOL_VERSION_MINOR: u8 = 1;
 
 /// Capability discovered from the `device_info` characteristic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

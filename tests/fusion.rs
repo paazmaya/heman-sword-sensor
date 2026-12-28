@@ -3,6 +3,18 @@ mod madgwick_fusion_tests {
     use heman_sword_sensor::SensorData;
 
     #[test]
+    fn rejecting_accelerometer_correction_does_not_reject_gyro_rotation() {
+        let sample = SensorData::new(16_393, 0, 0, 1000, 0, 0);
+        let mut filter = MadgwickAhrs::new(20.0, 0.1);
+        let gyro_only = filter.update_with_accel_gate(&sample, 0.05, false);
+        assert!(gyro_only.x > 0.003);
+        assert!(gyro_only.y.abs() < 0.0001);
+        filter.reset();
+        let corrected = filter.update_with_accel_gate(&sample, 0.05, true);
+        assert!(corrected.y.abs() > 0.001);
+    }
+
+    #[test]
     fn test_quaternion_identity_and_normalization() {
         let q = Quaternion::IDENTITY;
         assert!((q.norm() - 1.0).abs() < 1.0e-3);

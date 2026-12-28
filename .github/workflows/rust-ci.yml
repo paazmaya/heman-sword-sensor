@@ -57,7 +57,7 @@ jobs:
           cargo clippy --locked --all-targets --features nfc -- -D warnings
           cargo clippy --locked -p heman-sword-companion --all-targets -- -D warnings
           cargo clippy --locked -p heman-sword-companion --target wasm32-unknown-unknown -- -D warnings
-          cargo clippy --locked --features embedded --target thumbv7em-none-eabihf --bin heman_sword_sensor -- -D warnings
+          cargo clippy --locked --features embedded,motion-trace --target thumbv7em-none-eabihf --bin heman_sword_sensor -- -D warnings
 
       # Run the complete workspace test suite quickly in debug mode.
       - name: Nextest test suite
@@ -70,6 +70,13 @@ jobs:
           cargo test --locked --workspace --doc --features nfc
           RUSTDOCFLAGS='-D warnings -D missing_docs' cargo doc --locked -p heman-sword-companion --no-deps
           cd companion && trunk build --release
+
+      - name: Companion browser regression tests
+        working-directory: companion/tests
+        run: |
+          npm ci --ignore-scripts
+          npx --no-install playwright install --with-deps chromium
+          npm test
 
       # Build and inspect the ARM ELF layout before accepting firmware changes.
       - name: Firmware and ELF checks

@@ -14,7 +14,7 @@
 
 /// BLE command and event TLV protocol.
 pub mod api;
-/// BLE v1.0 capability, version, and companion operation result types.
+/// BLE capability, version, and companion operation result types.
 pub mod companion_api;
 /// Command application state and deterministic control outcomes.
 pub mod control;

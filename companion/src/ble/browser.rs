@@ -4,23 +4,26 @@
 
 use std::{
     cell::{Cell, RefCell},
+    future::Future,
     rc::Rc,
 };
 
+use futures::channel::oneshot;
+#[cfg(target_arch = "wasm32")]
+use futures::future::{Either, select};
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::Event;
 
 use super::protocol::{
-    ApiCommand, ApiEvent, COMMAND_UUID, DEVICE_INFO_UUID, DeviceInfo, ORIENTATION_UUID,
+    ApiCommand, ApiEvent, ApiStatus, COMMAND_UUID, DEVICE_INFO_UUID, DeviceInfo, ORIENTATION_UUID,
     PAIRING_UUID, SENSOR_UUID, SERVICE_UUID, SwordNotification, decode_orientation, decode_sensor,
 };
 
 thread_local! {
     static ACTIVE_CONNECTION: RefCell<Option<BrowserConnection>> = const { RefCell::new(None) };
     static NEXT_TRANSACTION_ID: Cell<u16> = const { Cell::new(1) };
-    static PENDING_ACK: RefCell<Option<PendingAck>> = const { RefCell::new(None) };
 }
 
 /// Error returned at the untrusted browser API boundary.
@@ -41,12 +44,26 @@ pub struct BrowserConnection {
     _server: JsValue,
     command: JsValue,
     _listeners: Vec<ConnectionListener>,
-    callback: Rc<dyn Fn(SwordNotification)>,
+    pending: PendingSlot,
 }
+
+type CommandReply = Result<Option<ApiEvent>, BrowserError>;
+type PendingSlot = Rc<RefCell<Option<PendingAck>>>;
 
 struct PendingAck {
     transaction_id: u16,
     opcode: u8,
+    acknowledged: bool,
+    snapshot: Option<ApiEvent>,
+    response: Option<oneshot::Sender<CommandReply>>,
+}
+
+struct PendingGuard(PendingSlot);
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.0.borrow_mut().take();
+    }
 }
 
 struct ConnectionListener {
@@ -71,8 +88,8 @@ impl Drop for ConnectionListener {
 pub struct ConnectedDevice {
     /// Browser-reported device name, or the stable fallback name.
     pub name: String,
-    /// Protocol/capability value advertised by v1.0 firmware.
-    pub info: Option<DeviceInfo>,
+    /// Protocol and capabilities advertised by the firmware.
+    pub info: DeviceInfo,
 }
 
 impl BrowserConnection {
@@ -81,6 +98,9 @@ impl BrowserConnection {
     pub async fn connect(
         on_notification: impl Fn(SwordNotification) + 'static,
     ) -> Result<ConnectedDevice, BrowserError> {
+        if ACTIVE_CONNECTION.with(|active| active.borrow().is_some()) {
+            return Err(BrowserError("Disconnect the current sword first".into()));
+        }
         let navigator = leptos::prelude::window().navigator();
         let bluetooth = get_property(&navigator, "bluetooth")
             .ok_or_else(|| BrowserError("Web Bluetooth is not available".into()))?;
@@ -89,8 +109,58 @@ impl BrowserConnection {
         let name = get_string(&device, "name").unwrap_or_else(|| "He-Man Sword".into());
         let gatt = get_property(&device, "gatt")
             .ok_or_else(|| BrowserError("The selected device has no GATT server".into()))?;
-        let server = invoke_promise(&gatt, "connect", &[]).await?;
-        let service = invoke_promise(&server, "getPrimaryService", &[SERVICE_UUID.into()]).await?;
+        let server = match within(
+            invoke_promise(&gatt, "connect", &[]),
+            10_000,
+            "GATT connection timed out",
+        )
+        .await
+        {
+            Ok(server) => server,
+            Err(error) => {
+                if let Err(cleanup) = disconnect_gatt(&gatt) {
+                    return Err(BrowserError(format!("{error}; cleanup failed: {cleanup}")));
+                }
+                return Err(error);
+            }
+        };
+        let pending = PendingSlot::default();
+        let callback: Rc<dyn Fn(SwordNotification)> = Rc::new(on_notification);
+        let setup = within(
+            Self::discover(&server, &device, &pending, callback),
+            10_000,
+            "GATT discovery or subscription timed out",
+        )
+        .await;
+        let (command, listeners, info) = match setup {
+            Ok(setup) => setup,
+            Err(error) => {
+                if let Err(cleanup) = disconnect_gatt(&server) {
+                    return Err(BrowserError(format!("{error}; cleanup failed: {cleanup}")));
+                }
+                return Err(error);
+            }
+        };
+        ACTIVE_CONNECTION.with(|active| {
+            *active.borrow_mut() = Some(Self {
+                _device: device,
+                _server: server,
+                command,
+                _listeners: listeners,
+                pending,
+            });
+        });
+        Ok(ConnectedDevice { name, info })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn discover(
+        server: &JsValue,
+        device: &JsValue,
+        pending: &PendingSlot,
+        callback: Rc<dyn Fn(SwordNotification)>,
+    ) -> Result<(JsValue, Vec<ConnectionListener>, DeviceInfo), BrowserError> {
+        let service = invoke_promise(server, "getPrimaryService", &[SERVICE_UUID.into()]).await?;
         let command = invoke_promise(&service, "getCharacteristic", &[COMMAND_UUID.into()]).await?;
         let sensor = invoke_promise(&service, "getCharacteristic", &[SENSOR_UUID.into()]).await?;
         let pairing = invoke_promise(&service, "getCharacteristic", &[PAIRING_UUID.into()]).await?;
@@ -98,41 +168,36 @@ impl BrowserConnection {
             invoke_promise(&service, "getCharacteristic", &[ORIENTATION_UUID.into()]).await?;
 
         let info_characteristic =
-            invoke_promise(&service, "getCharacteristic", &[DEVICE_INFO_UUID.into()])
-                .await
-                .ok();
-        let info = if let Some(characteristic) = info_characteristic.as_ref() {
-            let value = invoke_promise(characteristic, "readValue", &[]).await?;
-            DeviceInfo::decode(&data_view_bytes(value)?)
-        } else {
-            None
-        };
-
-        let callback: Rc<dyn Fn(SwordNotification)> = Rc::new(on_notification);
+            invoke_promise(&service, "getCharacteristic", &[DEVICE_INFO_UUID.into()]).await?;
+        let value = invoke_promise(&info_characteristic, "readValue", &[]).await?;
+        let info = DeviceInfo::decode(&data_view_bytes(value)?)
+            .ok_or_else(|| BrowserError("Firmware sent malformed device information".into()))?;
+        let slot = pending.clone();
+        let dispatch = Rc::new(move |notification| {
+            if is_active(&slot) {
+                if let SwordNotification::Event(event) = notification {
+                    resolve_event(&slot, event);
+                }
+                callback(notification);
+            }
+        });
         let mut listeners = Vec::new();
-        listeners.push(subscribe(&command, callback.clone(), NotificationKind::Event).await?);
-        listeners.push(subscribe(&sensor, callback.clone(), NotificationKind::Sensor).await?);
-        listeners.push(subscribe(&pairing, callback.clone(), NotificationKind::Pairing).await?);
+        listeners.push(subscribe(&command, dispatch.clone(), NotificationKind::Event).await?);
+        listeners.push(subscribe(&sensor, dispatch.clone(), NotificationKind::Sensor).await?);
+        listeners.push(subscribe(&pairing, dispatch.clone(), NotificationKind::Pairing).await?);
         listeners.push(
             subscribe(
                 &orientation,
-                callback.clone(),
+                dispatch.clone(),
                 NotificationKind::Orientation,
             )
             .await?,
         );
-        listeners.push(disconnect_listener(&device, callback.clone())?);
-
-        ACTIVE_CONNECTION.with(|active| {
-            *active.borrow_mut() = Some(Self {
-                _device: device,
-                _server: server,
-                command,
-                _listeners: listeners,
-                callback,
-            });
-        });
-        Ok(ConnectedDevice { name, info })
+        listeners.push(disconnect_listener(device, pending.clone(), dispatch)?);
+        if get_property(server, "connected").and_then(|value| value.as_bool()) != Some(true) {
+            return Err(BrowserError("The sword disconnected during setup".into()));
+        }
+        Ok((command, listeners, info))
     }
 
     /// Return an error on non-WASM host targets without touching browser globals.
@@ -146,72 +211,85 @@ impl BrowserConnection {
     }
 }
 
-/// Write one fixed command packet to the active characteristic.
+/// Write one command and await the firmware ACK and any requested status snapshot.
 #[cfg(target_arch = "wasm32")]
-pub async fn write_command(command: ApiCommand) -> Result<(), BrowserError> {
-    if PENDING_ACK.with(|pending| pending.borrow().is_some()) {
-        return Err(BrowserError(
-            "Another BLE command is still awaiting its acknowledgement".into(),
-        ));
-    }
-
-    let (characteristic, callback) = ACTIVE_CONNECTION
+pub async fn write_command(command: ApiCommand) -> CommandReply {
+    let (characteristic, pending) = ACTIVE_CONNECTION
         .with(|active| {
             active
                 .borrow()
                 .as_ref()
-                .map(|connection| (connection.command.clone(), connection.callback.clone()))
+                .map(|connection| (connection.command.clone(), connection.pending.clone()))
         })
         .ok_or_else(|| BrowserError("No sword is connected".into()))?;
+    if pending.borrow().is_some() {
+        return Err(BrowserError("Another BLE command is outstanding".into()));
+    }
     let transaction_id = NEXT_TRANSACTION_ID.with(|next| {
         let id = next.get();
         next.set(id.wrapping_add(1));
         id
     });
     let opcode = command.opcode();
-    PENDING_ACK.with(|pending| {
-        *pending.borrow_mut() = Some(PendingAck {
-            transaction_id,
-            opcode,
-        });
+    let (response, reply) = oneshot::channel();
+    *pending.borrow_mut() = Some(PendingAck {
+        transaction_id,
+        opcode,
+        acknowledged: false,
+        snapshot: None,
+        response: Some(response),
     });
+    let _guard = PendingGuard(pending);
     let bytes = Uint8Array::from(command.encode(transaction_id).as_slice());
-    if let Err(error) =
-        invoke_promise(&characteristic, "writeValueWithResponse", &[bytes.into()]).await
-    {
-        clear_pending(transaction_id);
-        return Err(error);
-    }
-    leptos::task::spawn_local(async move {
-        timeout_millis(5_000).await;
-        if clear_pending(transaction_id) {
-            callback(SwordNotification::Error(format!(
-                "BLE command {opcode:#04x} timed out waiting for transaction {transaction_id}"
-            )));
-        }
-    });
-    Ok(())
+    within(
+        invoke_promise(&characteristic, "writeValueWithResponse", &[bytes.into()]),
+        5_000,
+        "BLE write timed out; command outcome is unknown",
+    )
+    .await?;
+    within(
+        async {
+            reply.await.map_err(|_| {
+                BrowserError("Disconnected before command completed; outcome is unknown".into())
+            })?
+        },
+        5_000,
+        "Firmware reply timed out; command outcome is unknown",
+    )
+    .await
 }
 
 /// Disconnect the active GATT server and release notification callbacks.
 #[cfg(target_arch = "wasm32")]
 pub fn disconnect() -> Result<(), BrowserError> {
-    PENDING_ACK.with(|pending| *pending.borrow_mut() = None);
-    let connection = ACTIVE_CONNECTION.with(|active| active.borrow_mut().take());
-    let connection = connection.ok_or_else(|| BrowserError("No sword is connected".into()))?;
-    let function = get_property(&connection._server, "disconnect")
+    let server = ACTIVE_CONNECTION
+        .with(|active| {
+            active
+                .borrow()
+                .as_ref()
+                .map(|connection| connection._server.clone())
+        })
+        .ok_or_else(|| BrowserError("No sword is connected".into()))?;
+    disconnect_gatt(&server)?;
+    if let Some(connection) = ACTIVE_CONNECTION.with(|active| active.borrow_mut().take()) {
+        connection.pending.borrow_mut().take();
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn disconnect_gatt(server: &JsValue) -> Result<(), BrowserError> {
+    let function = get_property(server, "disconnect")
         .ok_or_else(|| BrowserError("GATT disconnect is unavailable".into()))?
         .dyn_into::<Function>()
         .map_err(|_| BrowserError("GATT disconnect is not callable".into()))?;
-    function
-        .apply(&connection._server, &Array::new())
-        .map_err(js_error)?;
+    function.apply(server, &Array::new()).map_err(js_error)?;
     Ok(())
 }
 
 /// Report transport unavailability on host test targets.
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn write_command(_command: ApiCommand) -> Result<(), BrowserError> {
+pub async fn write_command(_command: ApiCommand) -> CommandReply {
     Err(BrowserError("No browser transport is available".into()))
 }
 
@@ -270,7 +348,6 @@ async fn subscribe(
             }
             NotificationKind::Event => {
                 if let Some(event) = ApiEvent::parse(&bytes) {
-                    validate_event_transaction(event, &callback);
                     Some(SwordNotification::Event(event))
                 } else {
                     callback(SwordNotification::Error(
@@ -306,10 +383,14 @@ async fn subscribe(
 
 fn disconnect_listener(
     device: &JsValue,
+    pending: PendingSlot,
     callback: Rc<dyn Fn(SwordNotification)>,
 ) -> Result<ConnectionListener, BrowserError> {
     let listener = Closure::wrap(Box::new(move |_event: Event| {
-        PENDING_ACK.with(|pending| *pending.borrow_mut() = None);
+        if !is_active(&pending) {
+            return;
+        }
+        pending.borrow_mut().take();
         callback(SwordNotification::Disconnected);
         let connection = ACTIVE_CONNECTION.with(|active| active.borrow_mut().take());
         leptos::task::spawn_local(async move {
@@ -332,67 +413,81 @@ fn disconnect_listener(
     })
 }
 
-fn validate_event_transaction(event: ApiEvent, callback: &Rc<dyn Fn(SwordNotification)>) {
-    if let ApiEvent::CommandAck {
-        transaction_id,
-        ref_opcode,
-        ..
-    } = event
-    {
-        let outcome = PENDING_ACK.with(|pending| {
-            let mut pending = pending.borrow_mut();
-            let Some(expected) = pending.as_ref() else {
-                return Err(None);
-            };
-            if expected.transaction_id != transaction_id || expected.opcode != ref_opcode {
-                return Err(Some((expected.transaction_id, expected.opcode)));
-            }
-            *pending = None;
-            Ok(())
-        });
-        if let Err(None) = outcome {
-            callback(SwordNotification::Error(format!(
-                "Unexpected ACK for transaction {transaction_id}"
-            )));
-            return;
-        }
-        if let Err(Some((expected_id, expected_opcode))) = outcome {
-            callback(SwordNotification::Error(format!(
-                "ACK mismatch: expected {} for {:#04x}, received {} for {ref_opcode:#04x}",
-                expected_id, expected_opcode, transaction_id
-            )));
-        }
-    }
-}
-
-fn clear_pending(transaction_id: u16) -> bool {
-    PENDING_ACK.with(|pending| {
-        let mut pending = pending.borrow_mut();
-        if pending
+fn is_active(pending: &PendingSlot) -> bool {
+    ACTIVE_CONNECTION.with(|active| {
+        active
+            .borrow()
             .as_ref()
-            .is_some_and(|value| value.transaction_id == transaction_id)
-        {
-            *pending = None;
-            true
-        } else {
-            false
-        }
+            .is_some_and(|connection| Rc::ptr_eq(&connection.pending, pending))
     })
 }
 
+fn resolve_event(pending: &PendingSlot, event: ApiEvent) {
+    let mut pending = pending.borrow_mut();
+    let Some(expected) = pending.as_mut() else {
+        return;
+    };
+    let wants_snapshot = expected.opcode == ApiCommand::GetStatus.opcode();
+    match event {
+        ApiEvent::CommandAck {
+            transaction_id,
+            ref_opcode,
+            status,
+        } if transaction_id == expected.transaction_id && ref_opcode == expected.opcode => {
+            if status != ApiStatus::Ok {
+                if let Some(response) = expected.response.take() {
+                    let _ = response.send(Err(BrowserError(format!(
+                        "Firmware rejected command {ref_opcode:#04x}: {status:?}"
+                    ))));
+                }
+                return;
+            }
+            expected.acknowledged = true;
+        }
+        ApiEvent::DeviceStatus { transaction_id, .. }
+            if wants_snapshot && transaction_id == expected.transaction_id =>
+        {
+            expected.snapshot = Some(event);
+        }
+        _ => return,
+    };
+    if expected.acknowledged
+        && (!wants_snapshot || expected.snapshot.is_some())
+        && let Some(response) = expected.response.take()
+    {
+        let _ = response.send(Ok(expected.snapshot));
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
-async fn timeout_millis(milliseconds: i32) {
-    let promise = Promise::new(&mut |resolve, _reject| {
-        let callback = Closure::once_into_js(move || {
-            let _ = resolve.call0(&JsValue::UNDEFINED);
-        });
-        let _ = leptos::prelude::window().set_timeout_with_callback_and_timeout_and_arguments(
-            callback.unchecked_ref(),
+async fn within<T>(
+    future: impl Future<Output = Result<T, BrowserError>>,
+    milliseconds: i32,
+    timeout: &str,
+) -> Result<T, BrowserError> {
+    let window = leptos::prelude::window();
+    let (elapsed, timer) = oneshot::channel();
+    let callback = Closure::once(move || {
+        let _ = elapsed.send(());
+    });
+    let timeout_handle = window
+        .set_timeout_with_callback_and_timeout_and_arguments(
+            callback.as_ref().unchecked_ref(),
             milliseconds,
             &Array::new(),
-        );
-    });
-    let _ = JsFuture::from(promise).await;
+        )
+        .map_err(js_error)?;
+    struct Timer(web_sys::Window, i32);
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            self.0.clear_timeout_with_handle(self.1);
+        }
+    }
+    let _timer = Timer(window, timeout_handle);
+    match select(Box::pin(future), timer).await {
+        Either::Left((result, _)) => result,
+        Either::Right(_) => Err(BrowserError(timeout.into())),
+    }
 }
 
 fn get_property(value: &JsValue, name: &str) -> Option<JsValue> {
@@ -453,22 +548,19 @@ fn data_view_bytes(value: JsValue) -> Result<Vec<u8>, BrowserError> {
 }
 
 fn js_error(error: JsValue) -> BrowserError {
-    let message = js_sys::JSON::stringify(&error)
-        .ok()
-        .and_then(|value| value.as_string())
+    let message = get_string(&error, "message")
+        .or_else(|| error.as_string())
         .unwrap_or_else(|| "Unknown browser error".into());
     BrowserError(message)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use futures::channel::oneshot;
 
     use super::{
-        ApiCommand, BrowserError, PENDING_ACK, PendingAck, clear_pending,
-        validate_event_transaction, write_command,
+        ApiCommand, ApiEvent, ApiStatus, BrowserError, PendingAck, PendingSlot, resolve_event,
     };
-    use crate::ble::protocol::{ApiEvent, ApiStatus, SwordNotification};
 
     #[test]
     fn browser_error_exposes_message() {
@@ -476,65 +568,92 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn host_transport_rejects_non_browser_calls() {
-        assert!(futures::executor::block_on(write_command(ApiCommand::GetStatus)).is_err());
+        assert!(futures::executor::block_on(super::write_command(ApiCommand::GetStatus)).is_err());
+    }
+
+    fn pending(command: ApiCommand) -> (PendingSlot, oneshot::Receiver<super::CommandReply>) {
+        let slot = PendingSlot::default();
+        let (response, reply) = oneshot::channel();
+        *slot.borrow_mut() = Some(PendingAck {
+            transaction_id: 9,
+            opcode: command.opcode(),
+            acknowledged: false,
+            snapshot: None,
+            response: Some(response),
+        });
+        (slot, reply)
     }
 
     #[test]
-    fn ack_matching_clears_only_the_expected_transaction() {
-        PENDING_ACK.with(|pending| {
-            *pending.borrow_mut() = Some(PendingAck {
-                transaction_id: 9,
-                opcode: ApiCommand::GetStatus.opcode(),
-            });
-        });
-        assert!(!clear_pending(8));
-        let errors = Rc::new(Cell::new(0));
-        let callback_errors = errors.clone();
-        let callback: Rc<dyn Fn(SwordNotification)> = Rc::new(move |notification| {
-            if matches!(notification, SwordNotification::Error(_)) {
-                callback_errors.set(callback_errors.get() + 1);
-            }
-        });
-        validate_event_transaction(
+    fn get_status_requires_both_matching_replies() {
+        let (slot, mut reply) = pending(ApiCommand::GetStatus);
+        resolve_event(
+            &slot,
             ApiEvent::CommandAck {
                 transaction_id: 9,
                 ref_opcode: ApiCommand::GetStatus.opcode(),
                 status: ApiStatus::Ok,
             },
-            &callback,
         );
-        assert_eq!(errors.get(), 0);
-        assert!(PENDING_ACK.with(|pending| pending.borrow().is_none()));
+        assert_eq!(reply.try_recv(), Ok(None));
+        let status = ApiEvent::DeviceStatus {
+            transaction_id: 9,
+            pairing_status: 0,
+            led_mode: 0,
+            active_animation: 1,
+            brightness: 77,
+            thrust_threshold: 3000,
+            impact_threshold: 9000,
+        };
+        resolve_event(&slot, status);
+        assert_eq!(reply.try_recv(), Ok(Some(Ok(Some(status)))));
     }
 
     #[test]
-    fn mismatched_ack_is_reported() {
-        PENDING_ACK.with(|pending| {
-            *pending.borrow_mut() = Some(PendingAck {
-                transaction_id: 3,
-                opcode: 2,
-            });
-        });
-        let errors = Rc::new(Cell::new(0));
-        let callback_errors = errors.clone();
-        let callback: Rc<dyn Fn(SwordNotification)> = Rc::new(move |notification| {
-            if matches!(notification, SwordNotification::Error(_)) {
-                callback_errors.set(callback_errors.get() + 1);
-            }
-        });
-        validate_event_transaction(
+    fn stale_ack_is_ignored_and_rejection_is_surfaced() {
+        let command = ApiCommand::SaveProfile;
+        let (slot, mut reply) = pending(command);
+        for (transaction_id, ref_opcode) in
+            [(8, command.opcode()), (9, ApiCommand::GetStatus.opcode())]
+        {
+            resolve_event(
+                &slot,
+                ApiEvent::CommandAck {
+                    transaction_id,
+                    ref_opcode,
+                    status: ApiStatus::Ok,
+                },
+            );
+            assert_eq!(reply.try_recv(), Ok(None));
+        }
+        resolve_event(
+            &slot,
             ApiEvent::CommandAck {
-                transaction_id: 4,
-                ref_opcode: 2,
+                transaction_id: 9,
+                ref_opcode: command.opcode(),
+                status: ApiStatus::QueueOrStorageError,
+            },
+        );
+        let Some(Err(error)) = reply.try_recv().unwrap() else {
+            panic!("expected rejected command")
+        };
+        assert!(error.0.contains("Firmware rejected"));
+    }
+
+    #[test]
+    fn ordinary_ack_resolves_without_snapshot() {
+        let command = ApiCommand::SaveProfile;
+        let (slot, mut reply) = pending(command);
+        resolve_event(
+            &slot,
+            ApiEvent::CommandAck {
+                transaction_id: 9,
+                ref_opcode: command.opcode(),
                 status: ApiStatus::Ok,
             },
-            &callback,
         );
-        assert_eq!(errors.get(), 1);
-        assert_eq!(
-            PENDING_ACK.with(|pending| pending.borrow().as_ref().map(|v| v.transaction_id)),
-            Some(3)
-        );
+        assert_eq!(reply.try_recv(), Ok(Some(Ok(None))));
     }
 }

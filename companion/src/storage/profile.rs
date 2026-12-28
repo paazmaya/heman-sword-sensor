@@ -4,7 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
-const STORAGE_KEY: &str = "heman-sword-companion.profile.v1";
+const STORAGE_KEY: &str = "heman-sword-companion.profile.v2";
+const SCHEMA_VERSION: u8 = 2;
 
 /// Locally stored blade, gesture, and audio settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,12 +29,12 @@ pub struct LocalProfile {
 impl Default for LocalProfile {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: SCHEMA_VERSION,
             name: "My sword".into(),
             brightness: 255,
             color: [80, 180, 255],
-            thrust_threshold: 50,
-            impact_threshold: 300,
+            thrust_threshold: heman_sword_sensor::motion::LINEAR_THRUST_THRESHOLD,
+            impact_threshold: heman_sword_sensor::motion::LINEAR_IMPACT_THRESHOLD,
             sound_enabled: true,
         }
     }
@@ -42,7 +43,7 @@ impl Default for LocalProfile {
 impl LocalProfile {
     /// Return whether all persistable fields are safe and internally ordered.
     pub const fn is_valid(&self) -> bool {
-        self.version == 1
+        self.version == SCHEMA_VERSION
             && self.thrust_threshold > 0
             && self.impact_threshold > self.thrust_threshold
     }

@@ -39,6 +39,8 @@ embedded = [
 ]
 # NFC feature: enables NFC pairing/bonding logic (no embedded hardware required)
 nfc = []
+# Opt-in replayable runtime diagnostics over RTT.
+motion-trace = []
 
 [[bin]]
 name = "heman_sword_sensor"

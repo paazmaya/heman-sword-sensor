@@ -54,6 +54,19 @@ brightness/animation controls, and original locally synthesized sound effects.
 The default sound engine makes no external network request and uses no
 franchise recordings.
 
+The companion loads live controls from a correlated device status response.
+Browser-local values can be loaded as drafts without changing the sword. A
+command whose write or firmware reply times out is not retried automatically:
+refresh device settings or reconnect before deciding whether to repeat it.
+
+The optional browser regression suite uses Chromium with mocked BLE:
+
+```sh
+(cd companion && trunk build --release)
+npm --prefix companion/tests ci
+(cd companion/tests && npx playwright install chromium && npm test)
+```
+
 API documentation includes both crates:
 
 ```sh
@@ -86,12 +99,10 @@ This is not branch or embedded hardware coverage.
 Crash resistance is tested in layers: host tests exercise complete i16 sensor
 domains, malformed wire/persistence inputs, timing extremes, queue saturation,
 and both debug/release configurations; the embedded CI job builds and checks
-the ARM ELF. These checks do not prove a physical board is crash-free. Before
-each hardware release, run a sustained smoke test covering boot, IMU read
-failure/recovery, BLE reconnect/disconnect, NFC timeout and pairing, flash
-erase/write failure, queue overflow, LED frame starvation, low battery/power
-cycling, and at least 24 hours of continuous operation with a watchdog/reset
-counter and crash-log capture.
+the ARM ELF. These checks do not prove a physical board is crash-free. A
+passing [hardware release report](docs/hardware-release.md) is required for the
+exact firmware artifact before publishing a hardware release. That guide also
+describes the opt-in `motion-trace` feature and how to capture tuning data.
 
 Features: default is empty; `nfc` enables host-testable NFC/pairing logic;
 `embedded` enables the ARM firmware and hardware dependencies. `std` is currently
@@ -113,7 +124,7 @@ the previous 21-byte helper format was inconsistent with firmware storage.
 | `src/led.rs`, `src/fusion.rs`                    | Animation/PWM encoding and Madgwick orientation                     |
 | `src/api.rs`, `src/control.rs`                   | BLE wire codecs and command dispatch/outcomes                       |
 | `src/nfc.rs`, `src/pairing.rs`, `src/storage.rs` | Local tag identity, registration, flash records                     |
-| `src/main.rs`                                    | Composition, task wiring, sampling; calls `process_storage_request` |
+| `src/main.rs`                                    | Composition, task wiring, IMU sampling and diagnostics              |
 | `src/firmware/board.rs`, `ble.rs`                | Board/IMU setup and GATT/advertising                                |
 | `src/firmware/flash.rs`, `led.rs`, `nfc.rs`      | Ordered storage processing, PWM output, NFC boot gate               |
 | `tests/`                                         | Host regressions and protocol/persistence scenarios                 |
@@ -126,7 +137,8 @@ self-reported address for later whitelist filtering; Web Bluetooth applications
 must not treat that value or the allow-list match as identity proof.
 
 The sampling target is **20 Hz** and LED rendering uses an absolute **50 Hz**
-ticker. Notification delivery remains lossy at 10 Hz or 20 Hz. Latest-value
+ticker. A separate task owns flash I/O; the IMU loop does not await it.
+Notification delivery remains lossy at 10 Hz or 20 Hz. Latest-value
 signals overwrite unread telemetry; responses have priority. On reconnect,
 latest data and queued events reset, and
 a connection epoch prevents stale deferred ACK delivery. BLE notification-buffer
@@ -134,15 +146,21 @@ overflow is logged and telemetry skipped, not delivered losslessly.
 
 IMU packets contain raw counts, not SI units. Configured scales are ±2 g and
 ±245 degrees/s (approximately 0.061 mg/LSB and 8.75 mdps/LSB).
-Gesture thresholds are uncalibrated raw-count settings, not physical impact or
-jerk measurements; gravity and mounting affect classification.
+Gesture thresholds operate on gravity-compensated accelerometer counts, not
+physical impact or jerk measurements. The detector waits for a usable gravity
+reference and emits once per excursion until two quiet samples re-arm it.
+Defaults are provisional until measured against real traces from this mounting.
 
 Fusion estimates **relative orientation**, not position. There is no
 magnetometer-based absolute yaw reference; yaw drifts. Acceleration includes
 gravity. Do not interpret orientation or gesture output as position tracking.
 Manual LED mode suppresses motion overrides. A validated profile and stationary
-gyro calibration load from flash at boot. Runtime settings are only persisted
-after the companion issues `SaveProfile`, registration, or restore-defaults.
+gyro calibration load from the latest committed flash page at boot. Saves
+write and verify the inactive page before publishing it. Save, registration,
+restore-defaults, and successful gyro calibration can commit runtime settings.
+Forget commits a marker before erasing the previous page, so an interrupted
+cleanup cannot resurrect the profile. This is not a secure-erase guarantee.
+Prototype records are not migrated.
 Thrust/slash/impact effects return
 to breathing; MotionStop fades to black and remains Off.
 
@@ -337,7 +355,7 @@ total is 990 µF. Place them near the strip/module power entry.
   electronics. Secure components in a soft, safe prop and avoid striking people
   or objects.
 
-## One BLE v1.0 protocol contract
+## BLE v1.1 protocol contract
 
 Advertised name: **`He-Man Sword`**.
 Service UUID: **`6e400001-b5a3-f393-e0a9-e50e24dcca9e`**.
@@ -378,11 +396,11 @@ authenticated, and do not change the command.
 | `01`   | SetLedMode         | 6              | `mode:u8, r:u8, g:u8, b:u8, duration_ms:u16`            |
 | `02`   | SetBrightness      | 1              | `brightness:u8` (0–255)                                 |
 | `03`   | TriggerAnimation   | 3 or 6         | `animation:u8, duration_ms:u16[, r:u8, g:u8, b:u8]`     |
-| `04`   | SetThresholds      | 4              | `thrust:i16, impact:i16`; require `0 < thrust < impact` |
+| `04`   | SetThresholds      | 4              | `thrust:i16, impact:i16` in gravity-compensated counts; require `0 < thrust < impact` |
 | `05`   | GetStatus          | 0              | Empty; requests ACK and DeviceStatus                    |
 | `06`   | ClearBondedDevices | 0              | Empty; erase stored registration and reopen advertising |
 | `07`   | RegisterApplication| 0              | Persist onboarding completion                            |
-| `08`   | ForgetApplication  | 0              | Erase the persisted runtime profile                      |
+| `08`   | ForgetApplication  | 0              | Commit a marker so the persisted runtime profile is not loaded |
 | `09`   | SaveProfile        | 0              | Persist current runtime settings                         |
 | `0A`   | ResetOrientation   | 0              | Use the current quaternion as display origin             |
 | `0B`   | CalibrateImu       | 1              | `mode:u8` (currently `0`)                                 |
@@ -400,7 +418,7 @@ for every valid animation ID.
 | Opcode | Event        | Payload length | Payload in wire order                                                      |
 | ------ | ------------ | -------------- | -------------------------------------------------------------------------- |
 | `80`   | CommandAck   | 2              | `command_opcode:u8, status:u8`                                             |
-| `81`   | GestureEvent | 9              | `animation:u8, sequence:u16, uptime_ms:u32, peak_accel:i16`                 |
+| `81`   | GestureEvent | 9              | `animation:u8, sequence:u16, uptime_ms:u32, peak_accel:i16` (absolute gravity-compensated count, saturated at `32767`) |
 | `82`   | DeviceStatus | 8              | `pairing:u8, mode:u8, animation:u8, brightness:u8, thrust:i16, impact:i16` |
 | `83`   | CalibrationStatus | 2         | `state:u8, result:u8`                                                       |
 | `84`   | ProfileStatus | 3             | `profile_version:u8, dirty:u8, result:u8`                                   |
@@ -454,7 +472,7 @@ bash scripts/check-firmware.sh target/thumbv7em-none-eabihf/release/heman_sword_
 | ---------------------------- | ----------------------------- |
 | S140 flash reservation       | `0x00000000..0x00027000`      |
 | Application flash            | `0x00027000..0x000ED000`      |
-| Seeed bootloader reservation | `0x000ED000..0x000EF000`      |
+| Runtime profile pages (A/B)  | `0x000ED000..0x000EF000`      |
 | Retained registration page   | `0x000EF000..0x000F0000`      |
 | Application RAM              | `0x20010000..0x20040000`      |
 

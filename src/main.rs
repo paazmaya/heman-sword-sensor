@@ -11,7 +11,7 @@
 //! 3. Softdevice enable + spawn softdevice task
 //! 4. Load the stored BLE central or wait for an NFC pairing request
 //! 5. Spawn BLE advertising + sensor streaming tasks
-//! 6. Main loop samples the IMU and processes storage requests
+//! 6. Main loop samples the IMU independently of the storage task
 
 #![no_std]
 #![no_main]
@@ -21,13 +21,10 @@ mod firmware;
 use firmware::{
     ble::{
         ble_task, emit_event, softdevice_task, update_device_info_characteristic,
-        update_pairing_characteristic, Server, SERVER,
+        update_pairing_characteristic, Server, StorageCommand, SERVER, STORAGE_CHANNEL,
     },
     board::{init_i2c, init_imu, read_sensor_data},
-    flash::{
-        flash_read_bonded_device_full, flash_read_profile, process_storage_request,
-        save_runtime_profile,
-    },
+    flash::{flash_read_bonded_device_full, flash_read_profile, storage_task},
     led::led_task,
     nfc::{nfc_monitor_task, LOCAL_NFC_ID},
 };
@@ -59,13 +56,12 @@ use heman_sword_sensor::{
     calibration::StationaryCalibration,
     companion_api::CalibrationResult,
     control::LedAction as LedCommand,
-    detect_sword_gesture_with_thresholds,
     fusion::{MadgwickAhrs, Quaternion},
     led::{LedAnimation, LedControlMode, RgbColor},
+    motion::{GestureDetector, LINEAR_IMPACT_THRESHOLD, LINEAR_THRUST_THRESHOLD},
     pairing::is_valid_ble_mac,
-    profile::FirmwareProfile,
-    validate_sensor_data, SensorData, IMPACT_THRESHOLD, SENSOR_SAMPLING_INTERVAL_MS,
-    THRUST_THRESHOLD,
+    profile::{FirmwareProfile, ProfileRevisions},
+    validate_sensor_data, SensorData, SENSOR_SAMPLING_INTERVAL_MS,
 };
 
 // ============================================================================
@@ -111,8 +107,8 @@ static CONNECTION_EPOCH: AtomicU32 = AtomicU32::new(0);
 static LED_CMD_CHANNEL: Channel<CriticalSectionRawMutex, LedCommand, 8> = Channel::new();
 
 // Shared runtime state for `DeviceStatus` reporting and configurable gesture thresholds
-static ACTIVE_THRUST_THRESHOLD: AtomicI16 = AtomicI16::new(THRUST_THRESHOLD);
-static ACTIVE_IMPACT_THRESHOLD: AtomicI16 = AtomicI16::new(IMPACT_THRESHOLD);
+static ACTIVE_THRUST_THRESHOLD: AtomicI16 = AtomicI16::new(LINEAR_THRUST_THRESHOLD);
+static ACTIVE_IMPACT_THRESHOLD: AtomicI16 = AtomicI16::new(LINEAR_IMPACT_THRESHOLD);
 static ACTIVE_LED_MODE: AtomicU8 = AtomicU8::new(0); // 0 = AutoMotion, 1 = ManualOverride
 static ACTIVE_LED_ANIMATION: AtomicU8 = AtomicU8::new(1); // 1 = IdleBreathing
 static ACTIVE_LED_BRIGHTNESS: AtomicU8 = AtomicU8::new(255);
@@ -125,7 +121,7 @@ static ACTIVE_LED_COLOR_B: AtomicU8 = AtomicU8::new(255);
 static APPLICATION_REGISTERED: AtomicBool = AtomicBool::new(false);
 static CALIBRATION_VALID: AtomicBool = AtomicBool::new(false);
 static ORIENTATION_VALID: AtomicBool = AtomicBool::new(false);
-static PROFILE_DIRTY: AtomicBool = AtomicBool::new(false);
+static PROFILE_REVISIONS: ProfileRevisions = ProfileRevisions::new();
 static RESET_REASON: AtomicU8 = AtomicU8::new(255);
 static DESIRED_LED_MODE: AtomicU8 = AtomicU8::new(0);
 static DESIRED_LED_ANIMATION: AtomicU8 = AtomicU8::new(1);
@@ -140,8 +136,12 @@ static REFERENCE_ORIENTATION_W: AtomicI16 = AtomicI16::new(16384);
 static REFERENCE_ORIENTATION_X: AtomicI16 = AtomicI16::new(0);
 static REFERENCE_ORIENTATION_Y: AtomicI16 = AtomicI16::new(0);
 static REFERENCE_ORIENTATION_Z: AtomicI16 = AtomicI16::new(0);
-static CALIBRATION_REQUEST: Signal<CriticalSectionRawMutex, u16> = Signal::new();
+static CALIBRATION_REQUEST: Channel<CriticalSectionRawMutex, (u32, u16), 1> = Channel::new();
 static GESTURE_SEQUENCE: AtomicU16 = AtomicU16::new(0);
+
+fn mark_profile_changed() {
+    PROFILE_REVISIONS.changed();
+}
 
 /// Enqueue a sword blade LED animation on [`LED_CMD_CHANNEL`].
 fn trigger_led_animation(anim: LedAnimation) {
@@ -155,6 +155,10 @@ fn trigger_led_animation(anim: LedAnimation) {
 
 /// Apply a validated profile to the live firmware state.
 pub(crate) fn apply_runtime_profile(profile: FirmwareProfile) -> bool {
+    if LED_CMD_CHANNEL.free_capacity() < 3 {
+        warn!("LED queue full while applying runtime profile");
+        return false;
+    }
     APPLICATION_REGISTERED.store(profile.registered, Ordering::Relaxed);
     ACTIVE_LED_MODE.store(profile.led_mode, Ordering::Relaxed);
     ACTIVE_LED_BRIGHTNESS.store(profile.brightness, Ordering::Relaxed);
@@ -180,7 +184,6 @@ pub(crate) fn apply_runtime_profile(profile: FirmwareProfile) -> bool {
     REFERENCE_ORIENTATION_X.store(profile.reference_orientation[1], Ordering::Relaxed);
     REFERENCE_ORIENTATION_Y.store(profile.reference_orientation[2], Ordering::Relaxed);
     REFERENCE_ORIENTATION_Z.store(profile.reference_orientation[3], Ordering::Relaxed);
-    PROFILE_DIRTY.store(false, Ordering::Relaxed);
 
     let mode = if profile.led_mode == 0 {
         LedControlMode::AutoMotion
@@ -243,6 +246,7 @@ fn capture_reset_reason() {
 async fn main(spawner: Spawner) {
     init_heap();
     capture_reset_reason();
+    defmt::println!("reset_reason,{}", RESET_REASON.load(Ordering::Relaxed));
 
     info!("═══════════════════════════════════════════");
     info!("He-Man Sword Sensor – nRF52840 + embassy");
@@ -334,7 +338,7 @@ async fn main(spawner: Spawner) {
     // Softdevice event loop must run on its own task before any sd_flash operations
     spawner.spawn(unwrap!(softdevice_task(sd)));
     spawner.spawn(unwrap!(nfc_monitor_task(nfct)));
-    let mut sd_flash = SdFlash::take(sd);
+    spawner.spawn(unwrap!(storage_task(SdFlash::take(sd))));
 
     // =========================================================================
     // STEP 2 – Start from the stored bond; NFC opens the first pairing window
@@ -351,21 +355,26 @@ async fn main(spawner: Spawner) {
     spawner.spawn(unwrap!(ble_task(sd, server, bonded_mac)));
 
     // =========================================================================
-    // STEP 4 – MAIN LOOP: 20 Hz IMU + Madgwick AHRS + runtime flash/whitelist updates
+    // STEP 4 – MAIN LOOP: 20 Hz IMU + Madgwick AHRS
     // =========================================================================
     let mut ahrs = MadgwickAhrs::default();
+    let mut gesture_detector = GestureDetector::default();
     let mut ticker = Ticker::every(Duration::from_millis(SENSOR_SAMPLING_INTERVAL_MS));
     let mut previous_sample: Option<Instant> = None;
     let mut calibration: Option<CalibrationSession> = None;
+    let mut missed_samples = 0_u32;
+    let mut successful_samples = 0_u32;
+    let mut worst_gap_us = 0_u64;
+    let mut next_report = Instant::now() + Duration::from_secs(10);
     info!("📊 Sensor + Madgwick AHRS loop running at 20 Hz");
 
     loop {
-        process_storage_request(&mut sd_flash).await;
         runtime_watchdog.pet();
         update_pairing_characteristic(server);
-        if let Some(transaction_id) = CALIBRATION_REQUEST.try_take() {
-            if calibration.is_none() {
-                let epoch = CONNECTION_EPOCH.load(Ordering::Relaxed);
+        if let Ok((epoch, transaction_id)) = CALIBRATION_REQUEST.try_receive() {
+            if epoch != CONNECTION_EPOCH.load(Ordering::Relaxed) {
+                warn!("Discarding calibration request from disconnected client");
+            } else if calibration.is_none() {
                 calibration = Some(CalibrationSession {
                     capture: StationaryCalibration::new(100, 32),
                     transaction_id,
@@ -382,7 +391,7 @@ async fn main(spawner: Spawner) {
                 );
             } else {
                 emit_event(
-                    CONNECTION_EPOCH.load(Ordering::Relaxed),
+                    epoch,
                     ApiEvent::CalibrationStatus {
                         transaction_id,
                         state: 2,
@@ -393,33 +402,40 @@ async fn main(spawner: Spawner) {
         }
 
         // Run one iteration of 20 Hz sensor sampling + AHRS fusion + LED gesture dispatch
-        if let Some(mut data) = read_sensor_data(&mut imu) {
-            if !validate_sensor_data(&data) {
-                warn!("⚠️  sensor out of range");
-            } else {
-                if let Some(session) = calibration.as_mut() {
-                    session.capture.push(data.gyro_x, data.gyro_y, data.gyro_z);
-                }
-                let calibration_complete = calibration.as_ref().is_some_and(|session| {
-                    session.capture.sample_count() >= session.capture.required_samples()
-                });
-                if calibration_complete {
-                    let session = calibration.take().unwrap();
-                    let (result, stored) = match session.capture.finish() {
-                        Ok(bias) => {
-                            GYRO_BIAS_X.store(bias.x, Ordering::Relaxed);
-                            GYRO_BIAS_Y.store(bias.y, Ordering::Relaxed);
-                            GYRO_BIAS_Z.store(bias.z, Ordering::Relaxed);
-                            CALIBRATION_VALID.store(true, Ordering::Relaxed);
-                            PROFILE_DIRTY.store(true, Ordering::Relaxed);
-                            if save_runtime_profile(&mut sd_flash).await {
-                                (CalibrationResult::Success, true)
-                            } else {
-                                (CalibrationResult::StorageError, false)
-                            }
+        if let Some(mut data) = read_sensor_data(&mut imu).filter(validate_sensor_data) {
+            successful_samples = successful_samples.saturating_add(1);
+            if let Some(session) = calibration.as_mut() {
+                session.capture.push(data.gyro_x, data.gyro_y, data.gyro_z);
+            }
+            let calibration_complete = calibration.as_ref().is_some_and(|session| {
+                session.capture.sample_count() >= session.capture.required_samples()
+            });
+            if calibration_complete {
+                let session = calibration.take().unwrap();
+                let result = match session.capture.finish() {
+                    Ok(bias) => {
+                        GYRO_BIAS_X.store(bias.x, Ordering::Relaxed);
+                        GYRO_BIAS_Y.store(bias.y, Ordering::Relaxed);
+                        GYRO_BIAS_Z.store(bias.z, Ordering::Relaxed);
+                        CALIBRATION_VALID.store(true, Ordering::Relaxed);
+                        mark_profile_changed();
+                        if STORAGE_CHANNEL
+                            .try_send(StorageCommand::PersistCalibration {
+                                epoch: session.epoch,
+                                transaction_id: session.transaction_id,
+                                bias: [bias.x, bias.y, bias.z],
+                            })
+                            .is_err()
+                        {
+                            warn!("Storage queue full; calibration not saved");
+                            Some(CalibrationResult::StorageError)
+                        } else {
+                            None
                         }
-                        Err(_) => (CalibrationResult::MotionDetected, false),
-                    };
+                    }
+                    Err(_) => Some(CalibrationResult::MotionDetected),
+                };
+                if let Some(result) = result {
                     emit_event(
                         session.epoch,
                         ApiEvent::CalibrationStatus {
@@ -428,105 +444,141 @@ async fn main(spawner: Spawner) {
                             result,
                         },
                     );
-                    if !stored {
-                        PROFILE_DIRTY.store(true, Ordering::Relaxed);
-                    }
                 }
-                if CALIBRATION_VALID.load(Ordering::Relaxed) {
-                    data.gyro_x = data
-                        .gyro_x
-                        .saturating_sub(GYRO_BIAS_X.load(Ordering::Relaxed));
-                    data.gyro_y = data
-                        .gyro_y
-                        .saturating_sub(GYRO_BIAS_Y.load(Ordering::Relaxed));
-                    data.gyro_z = data
-                        .gyro_z
-                        .saturating_sub(GYRO_BIAS_Z.load(Ordering::Relaxed));
-                }
-                let thrust_thresh = ACTIVE_THRUST_THRESHOLD.load(Ordering::Relaxed);
-                let impact_thresh = ACTIVE_IMPACT_THRESHOLD.load(Ordering::Relaxed);
-
-                if let Some(gesture_anim) =
-                    detect_sword_gesture_with_thresholds(&data, thrust_thresh, impact_thresh)
-                {
-                    trigger_led_animation(gesture_anim);
-                    let peak = data
-                        .accel_x
-                        .saturating_abs()
-                        .max(data.accel_y.saturating_abs())
-                        .max(data.accel_z.saturating_abs());
-                    let sequence = GESTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-                    let evt = ApiEvent::GestureEvent {
-                        animation_id: gesture_anim.id(),
-                        sequence,
-                        uptime_ms: Instant::now().as_millis() as u32,
-                        peak_accel: peak,
-                    };
-                    GESTURE_CHANNEL.signal(evt.encode());
-                }
-
-                // Step Madgwick AHRS filter and stream 8-byte Q14 quaternion
-                let now = Instant::now();
-                let dt_seconds = previous_sample
-                    .map_or(SENSOR_SAMPLING_INTERVAL_MS as f32 / 1000.0, |previous| {
-                        now.duration_since(previous).as_micros() as f32 / 1_000_000.0
-                    });
-                previous_sample = Some(now);
-                let quat = ahrs.update_from_sensor_data_with_dt(&data, dt_seconds);
-                if RESET_ORIENTATION_REQUESTED.swap(false, Ordering::AcqRel) {
-                    let bytes = quat.to_q14_bytes();
-                    let values = [
-                        i16::from_le_bytes([bytes[0], bytes[1]]),
-                        i16::from_le_bytes([bytes[2], bytes[3]]),
-                        i16::from_le_bytes([bytes[4], bytes[5]]),
-                        i16::from_le_bytes([bytes[6], bytes[7]]),
-                    ];
-                    REFERENCE_ORIENTATION_W.store(values[0], Ordering::Relaxed);
-                    REFERENCE_ORIENTATION_X.store(values[1], Ordering::Relaxed);
-                    REFERENCE_ORIENTATION_Y.store(values[2], Ordering::Relaxed);
-                    REFERENCE_ORIENTATION_Z.store(values[3], Ordering::Relaxed);
-                    ORIENTATION_VALID.store(true, Ordering::Relaxed);
-                    PROFILE_DIRTY.store(true, Ordering::Relaxed);
-                }
-                let display_quat = if ORIENTATION_VALID.load(Ordering::Relaxed) {
-                    let reference = Quaternion::from_q14_bytes(&[
-                        REFERENCE_ORIENTATION_W
-                            .load(Ordering::Relaxed)
-                            .to_le_bytes()[0],
-                        REFERENCE_ORIENTATION_W
-                            .load(Ordering::Relaxed)
-                            .to_le_bytes()[1],
-                        REFERENCE_ORIENTATION_X
-                            .load(Ordering::Relaxed)
-                            .to_le_bytes()[0],
-                        REFERENCE_ORIENTATION_X
-                            .load(Ordering::Relaxed)
-                            .to_le_bytes()[1],
-                        REFERENCE_ORIENTATION_Y
-                            .load(Ordering::Relaxed)
-                            .to_le_bytes()[0],
-                        REFERENCE_ORIENTATION_Y
-                            .load(Ordering::Relaxed)
-                            .to_le_bytes()[1],
-                        REFERENCE_ORIENTATION_Z
-                            .load(Ordering::Relaxed)
-                            .to_le_bytes()[0],
-                        REFERENCE_ORIENTATION_Z
-                            .load(Ordering::Relaxed)
-                            .to_le_bytes()[1],
-                    ]);
-                    reference.conjugate().multiply(quat).normalized()
-                } else {
-                    quat
-                };
-                ORIENTATION_CHANNEL.signal(display_quat.to_q14_bytes());
-
-                SENSOR_CHANNEL.signal(data);
-                info!(
-                    "A:({},{},{}) G:({},{},{})",
-                    data.accel_x, data.accel_y, data.accel_z, data.gyro_x, data.gyro_y, data.gyro_z
-                );
             }
+            let now = Instant::now();
+            let gap_us = previous_sample.map_or(SENSOR_SAMPLING_INTERVAL_MS * 1_000, |previous| {
+                now.duration_since(previous).as_micros()
+            });
+            worst_gap_us = worst_gap_us.max(gap_us);
+            let gap_detected = gap_us > SENSOR_SAMPLING_INTERVAL_MS * 2_000;
+            if gap_detected {
+                gesture_detector.reset();
+            }
+            previous_sample = Some(now);
+            #[cfg(feature = "motion-trace")]
+            defmt::println!(
+                "imu,{},{},{},{},{},{},{}",
+                now.as_micros(),
+                data.accel_x,
+                data.accel_y,
+                data.accel_z,
+                data.gyro_x,
+                data.gyro_y,
+                data.gyro_z
+            );
+            if CALIBRATION_VALID.load(Ordering::Relaxed) {
+                data.gyro_x = data
+                    .gyro_x
+                    .saturating_sub(GYRO_BIAS_X.load(Ordering::Relaxed));
+                data.gyro_y = data
+                    .gyro_y
+                    .saturating_sub(GYRO_BIAS_Y.load(Ordering::Relaxed));
+                data.gyro_z = data
+                    .gyro_z
+                    .saturating_sub(GYRO_BIAS_Z.load(Ordering::Relaxed));
+            }
+            if let Some(orientation) = gesture_detector.acquire_gravity(&data) {
+                ahrs.seed(orientation);
+            }
+            let trust_acceleration = !gesture_detector.is_ready()
+                || GestureDetector::trusts_acceleration(&data, ahrs.quaternion());
+            let dt_us = if gap_detected {
+                SENSOR_SAMPLING_INTERVAL_MS * 1_000
+            } else {
+                gap_us
+            };
+            let quat =
+                ahrs.update_with_accel_gate(&data, dt_us as f32 / 1_000_000.0, trust_acceleration);
+            if let Some((gesture_anim, peak)) = gesture_detector.update(
+                &data,
+                quat,
+                ACTIVE_THRUST_THRESHOLD.load(Ordering::Relaxed),
+                ACTIVE_IMPACT_THRESHOLD.load(Ordering::Relaxed),
+            ) {
+                trigger_led_animation(gesture_anim);
+                let sequence = GESTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "motion-trace")]
+                defmt::println!(
+                    "gesture,{},{},{},{}",
+                    now.as_micros(),
+                    sequence,
+                    gesture_anim.id(),
+                    peak
+                );
+                let evt = ApiEvent::GestureEvent {
+                    animation_id: gesture_anim.id(),
+                    sequence,
+                    uptime_ms: Instant::now().as_millis() as u32,
+                    peak_accel: peak,
+                };
+                GESTURE_CHANNEL.signal(evt.encode());
+            }
+
+            if RESET_ORIENTATION_REQUESTED.swap(false, Ordering::AcqRel) {
+                let bytes = quat.to_q14_bytes();
+                let values = [
+                    i16::from_le_bytes([bytes[0], bytes[1]]),
+                    i16::from_le_bytes([bytes[2], bytes[3]]),
+                    i16::from_le_bytes([bytes[4], bytes[5]]),
+                    i16::from_le_bytes([bytes[6], bytes[7]]),
+                ];
+                REFERENCE_ORIENTATION_W.store(values[0], Ordering::Relaxed);
+                REFERENCE_ORIENTATION_X.store(values[1], Ordering::Relaxed);
+                REFERENCE_ORIENTATION_Y.store(values[2], Ordering::Relaxed);
+                REFERENCE_ORIENTATION_Z.store(values[3], Ordering::Relaxed);
+                ORIENTATION_VALID.store(true, Ordering::Relaxed);
+                mark_profile_changed();
+            }
+            let display_quat = if ORIENTATION_VALID.load(Ordering::Relaxed) {
+                let reference = Quaternion::from_q14_bytes(&[
+                    REFERENCE_ORIENTATION_W
+                        .load(Ordering::Relaxed)
+                        .to_le_bytes()[0],
+                    REFERENCE_ORIENTATION_W
+                        .load(Ordering::Relaxed)
+                        .to_le_bytes()[1],
+                    REFERENCE_ORIENTATION_X
+                        .load(Ordering::Relaxed)
+                        .to_le_bytes()[0],
+                    REFERENCE_ORIENTATION_X
+                        .load(Ordering::Relaxed)
+                        .to_le_bytes()[1],
+                    REFERENCE_ORIENTATION_Y
+                        .load(Ordering::Relaxed)
+                        .to_le_bytes()[0],
+                    REFERENCE_ORIENTATION_Y
+                        .load(Ordering::Relaxed)
+                        .to_le_bytes()[1],
+                    REFERENCE_ORIENTATION_Z
+                        .load(Ordering::Relaxed)
+                        .to_le_bytes()[0],
+                    REFERENCE_ORIENTATION_Z
+                        .load(Ordering::Relaxed)
+                        .to_le_bytes()[1],
+                ]);
+                reference.conjugate().multiply(quat).normalized()
+            } else {
+                quat
+            };
+            ORIENTATION_CHANNEL.signal(display_quat.to_q14_bytes());
+
+            SENSOR_CHANNEL.signal(data);
+        } else {
+            missed_samples = missed_samples.saturating_add(1);
+            gesture_detector.reset();
+        }
+        if Instant::now() >= next_report {
+            defmt::println!(
+                "imu_stats,{},{},{}",
+                successful_samples,
+                missed_samples,
+                worst_gap_us
+            );
+            missed_samples = 0;
+            successful_samples = 0;
+            worst_gap_us = 0;
+            next_report = Instant::now() + Duration::from_secs(10);
         }
         if let Some(session) = &calibration {
             if Instant::now().duration_since(session.started_at).as_secs() >= 8 {

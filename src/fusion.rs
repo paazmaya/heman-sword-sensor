@@ -215,6 +215,13 @@ impl MadgwickAhrs {
         self.q = Quaternion::IDENTITY;
     }
 
+    /// Align tilt to measured gravity without needlessly re-zeroing yaw.
+    pub fn seed(&mut self, orientation: Quaternion) {
+        let difference = self.q.multiply(orientation.conjugate());
+        let yaw = Quaternion::new(difference.w, 0.0, 0.0, difference.z).normalized();
+        self.q = yaw.multiply(orientation).normalized();
+    }
+
     /// Step the filter using a raw [`SensorData`] sample.
     pub fn update_from_sensor_data(&mut self, data: &SensorData) -> Quaternion {
         self.update_from_sensor_data_with_dt(data, self.inv_sample_freq)
@@ -229,15 +236,31 @@ impl MadgwickAhrs {
         data: &SensorData,
         dt_seconds: f32,
     ) -> Quaternion {
+        self.update_with_accel_gate(data, dt_seconds, true)
+    }
+
+    /// Step the filter while optionally rejecting accelerometer correction.
+    pub fn update_with_accel_gate(
+        &mut self,
+        data: &SensorData,
+        dt_seconds: f32,
+        trust_acceleration: bool,
+    ) -> Quaternion {
         if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
             return self.q;
         }
         let gx = gyro_lsb_to_rad_s(data.gyro_x);
         let gy = gyro_lsb_to_rad_s(data.gyro_y);
         let gz = gyro_lsb_to_rad_s(data.gyro_z);
-        let ax = accel_lsb_to_g(data.accel_x);
-        let ay = accel_lsb_to_g(data.accel_y);
-        let az = accel_lsb_to_g(data.accel_z);
+        let (ax, ay, az) = if trust_acceleration {
+            (
+                accel_lsb_to_g(data.accel_x),
+                accel_lsb_to_g(data.accel_y),
+                accel_lsb_to_g(data.accel_z),
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
         let configured_inverse = self.inv_sample_freq;
         self.inv_sample_freq = dt_seconds;
         let result = self.update_imu(gx, gy, gz, ax, ay, az);

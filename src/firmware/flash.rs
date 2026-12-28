@@ -3,11 +3,11 @@
 use crate::{
     apply_runtime_profile,
     firmware::ble::{emit_event, StorageCommand, STORAGE_CHANNEL, WHITELIST_UPDATE_SIGNAL},
-    ACTIVE_IMPACT_THRESHOLD, ACTIVE_TELEMETRY_RATE, ACTIVE_THRUST_THRESHOLD,
+    mark_profile_changed, ACTIVE_IMPACT_THRESHOLD, ACTIVE_TELEMETRY_RATE, ACTIVE_THRUST_THRESHOLD,
     APPLICATION_REGISTERED, CALIBRATION_REQUEST, CALIBRATION_VALID, CONNECTION_EPOCH,
     DESIRED_LED_ANIMATION, DESIRED_LED_BRIGHTNESS, DESIRED_LED_COLOR_B, DESIRED_LED_COLOR_G,
     DESIRED_LED_COLOR_R, DESIRED_LED_MODE, GYRO_BIAS_X, GYRO_BIAS_Y, GYRO_BIAS_Z,
-    ORIENTATION_VALID, PROFILE_DIRTY, REFERENCE_ORIENTATION_W, REFERENCE_ORIENTATION_X,
+    ORIENTATION_VALID, PROFILE_REVISIONS, REFERENCE_ORIENTATION_W, REFERENCE_ORIENTATION_X,
     REFERENCE_ORIENTATION_Y, REFERENCE_ORIENTATION_Z,
 };
 use core::sync::atomic::Ordering;
@@ -15,11 +15,12 @@ use defmt::{info, warn};
 use embedded_storage_async::nor_flash::NorFlash;
 use heman_sword_sensor::{
     api::{ApiEvent, ApiStatus},
-    companion_api::ProfileResult,
+    companion_api::{CalibrationResult, ProfileResult},
     control::RuntimeAction,
     profile::{
-        FirmwareProfile, PROFILE_FLASH_SIZE, PROFILE_FLASH_START, PROFILE_RECORD_SIZE,
-        SCHEMA_VERSION,
+        commit_profile, forget_profile, latest_commit, FirmwareProfile, ProfileFlash,
+        ProfileWriteError, PROFILE_FLASH_BACKUP, PROFILE_FLASH_SIZE, PROFILE_FLASH_START,
+        PROFILE_RECORD_SIZE, SCHEMA_VERSION,
     },
     set_nfc_pairing_status,
     storage::{
@@ -51,8 +52,39 @@ impl AsyncBondedDeviceBackend for SoftdeviceStorage<'_> {
     }
 }
 
-#[repr(C, align(4))]
-struct AlignedProfile([u8; PROFILE_RECORD_SIZE]);
+const PROFILE_PAGES: [u32; 2] = [PROFILE_FLASH_START, PROFILE_FLASH_BACKUP];
+
+impl ProfileFlash for SoftdeviceStorage<'_> {
+    fn read(&self, slot: usize) -> [u8; PROFILE_RECORD_SIZE] {
+        read_profile_slot(slot)
+    }
+
+    async fn erase(&mut self, slot: usize) -> Result<(), ProfileWriteError> {
+        let start = PROFILE_PAGES[slot];
+        self.0
+            .erase(start, start + PROFILE_FLASH_SIZE as u32)
+            .await
+            .map_err(|error| {
+                warn!("Profile erase failed: {:?}", error);
+                ProfileWriteError::Erase
+            })
+    }
+
+    async fn write(
+        &mut self,
+        slot: usize,
+        offset: usize,
+        words: &[u8],
+    ) -> Result<(), ProfileWriteError> {
+        self.0
+            .write(PROFILE_PAGES[slot] + offset as u32, words)
+            .await
+            .map_err(|error| {
+                warn!("Profile write failed: {:?}", error);
+                ProfileWriteError::Write
+            })
+    }
+}
 
 /// Read the registered-device envelope directly from memory-mapped flash.
 pub(crate) fn flash_read_bonded_device_full() -> Option<(BondedDevice, [u8; 10])> {
@@ -69,14 +101,19 @@ pub(crate) fn flash_read_bonded_device_full() -> Option<(BondedDevice, [u8; 10])
 
 /// Read and validate the persisted runtime profile directly from flash.
 pub(crate) fn flash_read_profile() -> Option<FirmwareProfile> {
-    let addr = PROFILE_FLASH_START as *const u8;
+    latest_commit([read_profile_slot(0), read_profile_slot(1)])
+        .and_then(|(_, commit)| commit.profile)
+}
+
+fn read_profile_slot(slot: usize) -> [u8; PROFILE_RECORD_SIZE] {
+    let addr = PROFILE_PAGES[slot] as *const u8;
     let mut bytes = [0; PROFILE_RECORD_SIZE];
     unsafe {
         for (index, byte) in bytes.iter_mut().enumerate() {
             *byte = addr.add(index).read_volatile();
         }
     }
-    FirmwareProfile::decode(&bytes).ok()
+    bytes
 }
 
 async fn write_bonded_device(
@@ -136,52 +173,48 @@ fn current_profile() -> Option<FirmwareProfile> {
         .map(|_| profile)
 }
 
-/// Persist the complete current runtime profile.
-pub(crate) async fn save_runtime_profile(flash: &mut SdFlash) -> bool {
-    let Some(profile) = current_profile() else {
+async fn save_runtime_profile(
+    flash: &mut SdFlash,
+    register: bool,
+    calibration_bias: Option<[i16; 3]>,
+) -> bool {
+    let revision = PROFILE_REVISIONS.snapshot();
+    let Some(mut profile) = current_profile() else {
         warn!("Current runtime profile is invalid");
         return false;
     };
-    write_profile(flash, &profile).await
-}
-
-async fn write_profile(flash: &mut SdFlash, profile: &FirmwareProfile) -> bool {
-    let record = AlignedProfile(profile.encode());
-    if let Err(error) = flash
-        .erase(
-            PROFILE_FLASH_START,
-            PROFILE_FLASH_START + PROFILE_FLASH_SIZE as u32,
-        )
-        .await
+    if register {
+        profile.registered = true;
+    }
+    if calibration_bias.is_some_and(|bias| !profile.calibration_valid || profile.gyro_bias != bias)
     {
-        warn!("Profile erase failed: {:?}", error);
+        warn!("Calibration was replaced before it could be persisted");
         return false;
     }
-    if let Err(error) = flash.write(PROFILE_FLASH_START, &record.0).await {
-        warn!("Profile write failed: {:?}", error);
+    if let Err(error) = commit_profile(&mut SoftdeviceStorage(flash), Some(profile)).await {
+        warn!("Profile commit failed: {:?}", defmt::Debug2Format(&error));
         return false;
     }
-    PROFILE_DIRTY.store(false, Ordering::Relaxed);
+    if register {
+        APPLICATION_REGISTERED.store(true, Ordering::Relaxed);
+    }
+    PROFILE_REVISIONS.committed(revision);
     true
 }
 
 async fn erase_profile(flash: &mut SdFlash) -> bool {
-    match flash
-        .erase(
-            PROFILE_FLASH_START,
-            PROFILE_FLASH_START + PROFILE_FLASH_SIZE as u32,
-        )
-        .await
-    {
-        Ok(()) => {
-            PROFILE_DIRTY.store(true, Ordering::Relaxed);
-            true
-        }
-        Err(error) => {
-            warn!("Profile erase failed: {:?}", error);
-            false
-        }
+    let result = forget_profile(&mut SoftdeviceStorage(flash)).await;
+    if let Err(error) = result {
+        warn!("Profile forget failed: {:?}", defmt::Debug2Format(&error));
     }
+    // Prior-slot cleanup can fail after the marker has already been published.
+    if latest_commit([read_profile_slot(0), read_profile_slot(1)])
+        .is_some_and(|(_, commit)| commit.profile.is_none())
+    {
+        APPLICATION_REGISTERED.store(false, Ordering::Relaxed);
+        mark_profile_changed();
+    }
+    result.is_ok()
 }
 
 fn emit_ack(epoch: u32, transaction_id: u16, opcode: u8, ok: bool) {
@@ -205,7 +238,7 @@ fn emit_profile_status(epoch: u32, transaction_id: u16, ok: bool) {
         ApiEvent::ProfileStatus {
             transaction_id,
             profile_version: SCHEMA_VERSION,
-            dirty: u8::from(PROFILE_DIRTY.load(Ordering::Relaxed)),
+            dirty: u8::from(PROFILE_REVISIONS.is_dirty()),
             result: if ok {
                 ProfileResult::Success
             } else {
@@ -215,15 +248,23 @@ fn emit_profile_status(epoch: u32, transaction_id: u16, ok: bool) {
     );
 }
 
-/// Execute the next ordered runtime/persistence request.
-pub(crate) async fn process_storage_request(sd_flash: &mut SdFlash) {
-    let Ok(command) = STORAGE_CHANNEL.try_receive() else {
-        return;
-    };
+/// Own flash I/O independently of IMU sampling.
+#[embassy_executor::task]
+pub(crate) async fn storage_task(mut flash: SdFlash) -> ! {
+    loop {
+        let command = STORAGE_CHANNEL.receive().await;
+        process_storage_request(&mut flash, command).await;
+    }
+}
+
+async fn process_storage_request(sd_flash: &mut SdFlash, command: StorageCommand) {
     let epoch = match &command {
-        StorageCommand::ReplaceMac { epoch, .. } | StorageCommand::Runtime { epoch, .. } => *epoch,
+        StorageCommand::ReplaceMac { epoch, .. } | StorageCommand::Runtime { epoch, .. } => {
+            Some(*epoch)
+        }
+        StorageCommand::PersistCalibration { .. } => None,
     };
-    if epoch != CONNECTION_EPOCH.load(Ordering::Relaxed) {
+    if epoch.is_some_and(|epoch| epoch != CONNECTION_EPOCH.load(Ordering::Relaxed)) {
         warn!("Discarding queued storage command from disconnected client");
         return;
     }
@@ -252,6 +293,7 @@ pub(crate) async fn process_storage_request(sd_flash: &mut SdFlash) {
             });
         }
         StorageCommand::Runtime {
+            epoch,
             transaction_id,
             action,
             ..
@@ -269,31 +311,25 @@ pub(crate) async fn process_storage_request(sd_flash: &mut SdFlash) {
                 emit_ack(epoch, transaction_id, action.opcode(), cleared);
             }
             RuntimeAction::RegisterApplication => {
-                APPLICATION_REGISTERED.store(true, Ordering::Relaxed);
-                PROFILE_DIRTY.store(true, Ordering::Relaxed);
-                let saved = save_runtime_profile(sd_flash).await;
-                if !saved {
-                    APPLICATION_REGISTERED.store(false, Ordering::Relaxed);
-                }
+                let saved = save_runtime_profile(sd_flash, true, None).await;
                 emit_ack(epoch, transaction_id, action.opcode(), saved);
                 emit_profile_status(epoch, transaction_id, saved);
             }
             RuntimeAction::ForgetApplication => {
                 let erased = erase_profile(sd_flash).await;
-                if erased {
-                    APPLICATION_REGISTERED.store(false, Ordering::Relaxed);
-                }
                 emit_ack(epoch, transaction_id, action.opcode(), erased);
                 emit_profile_status(epoch, transaction_id, erased);
             }
             RuntimeAction::SaveProfile => {
-                let saved = save_runtime_profile(sd_flash).await;
+                let saved = save_runtime_profile(sd_flash, false, None).await;
                 emit_ack(epoch, transaction_id, action.opcode(), saved);
                 emit_profile_status(epoch, transaction_id, saved);
             }
             RuntimeAction::CalibrateImu { .. } => {
-                CALIBRATION_REQUEST.signal(transaction_id);
-                emit_ack(epoch, transaction_id, action.opcode(), true);
+                let accepted = CALIBRATION_REQUEST
+                    .try_send((epoch, transaction_id))
+                    .is_ok();
+                emit_ack(epoch, transaction_id, action.opcode(), accepted);
             }
             RuntimeAction::RestoreDefaults => {
                 let profile = FirmwareProfile {
@@ -301,9 +337,9 @@ pub(crate) async fn process_storage_request(sd_flash: &mut SdFlash) {
                     ..FirmwareProfile::default()
                 };
                 let applied = apply_runtime_profile(profile);
-                PROFILE_DIRTY.store(true, Ordering::Relaxed);
                 let saved = if applied {
-                    save_runtime_profile(sd_flash).await
+                    mark_profile_changed();
+                    save_runtime_profile(sd_flash, false, None).await
                 } else {
                     false
                 };
@@ -312,5 +348,24 @@ pub(crate) async fn process_storage_request(sd_flash: &mut SdFlash) {
                 emit_profile_status(epoch, transaction_id, ok);
             }
         },
+        StorageCommand::PersistCalibration {
+            epoch,
+            transaction_id,
+            bias,
+        } => {
+            let result = if save_runtime_profile(sd_flash, false, Some(bias)).await {
+                CalibrationResult::Success
+            } else {
+                CalibrationResult::StorageError
+            };
+            emit_event(
+                epoch,
+                ApiEvent::CalibrationStatus {
+                    transaction_id,
+                    state: 2,
+                    result,
+                },
+            );
+        }
     }
 }

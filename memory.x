@@ -5,9 +5,9 @@
  * (the same S140 API major version).
  *
  * The Seeed linker reserves 0x000ED000..0x000EF000 beyond the app image.
- * Companion profile storage occupies 0x000ED000..0x000EE000, and legacy bond
- * storage occupies 0x000EF000..0x000F0000. The intervening page remains
- * reserved. All writes use the SoftDevice API.
+ * The companion profile alternates between pages at 0x000ED000 and
+ * 0x000EE000; registration storage occupies 0x000EF000..0x000F0000.
+ * All writes use the SoftDevice API.
  *
  * With SoftDevice:
  *   FLASH origin: 0x00027000  (after S140)

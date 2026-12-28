@@ -4,7 +4,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use heman_sword_sensor::{
     api::ApiEvent,
-    companion_api::Capabilities,
+    companion_api::{Capabilities, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR},
     led::{LedAnimation, RgbColor},
 };
 use leptos::{prelude::*, task::spawn_local};
@@ -28,27 +28,92 @@ use crate::{
 #[component]
 pub fn App() -> impl IntoView {
     let capabilities = BrowserCapabilities::detect();
-    let profile = crate::storage::profile::load()
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let (profile, profile_error) = match crate::storage::profile::load() {
+        Ok(profile) => (profile.unwrap_or_default(), String::new()),
+        Err(error) => (
+            LocalProfile::default(),
+            format!("Profile load failed: {error:?}"),
+        ),
+    };
     let connection = RwSignal::new(ConnectionState::Disconnected);
     let device_name = RwSignal::new("No sword selected".to_owned());
     let firmware = RwSignal::new("No protocol information".to_owned());
     let telemetry = RwSignal::new("Waiting for sensor data".to_owned());
     let orientation = RwSignal::new([1.0_f32, 0.0, 0.0, 0.0]);
     let last_event = RwSignal::new("No command/event received".to_owned());
-    let last_error = RwSignal::new(String::new());
+    let last_error = RwSignal::new(profile_error);
+    let busy = RwSignal::new(false);
+    let session = RwSignal::new(0_u32);
+    let last_status = RwSignal::new(None);
     let brightness = RwSignal::new(profile.brightness);
     let thrust_threshold = RwSignal::new(profile.thrust_threshold);
     let impact_threshold = RwSignal::new(profile.impact_threshold);
     let sound_unlocked = RwSignal::new(false);
     let deduper = Rc::new(RefCell::new(SequenceDeduper::default()));
 
+    let apply_status = move |event| {
+        if let Some(ApiEvent::DeviceStatus {
+            brightness: current_brightness,
+            thrust_threshold: current_thrust,
+            impact_threshold: current_impact,
+            ..
+        }) = event
+        {
+            brightness.set(current_brightness);
+            thrust_threshold.set(current_thrust);
+            impact_threshold.set(current_impact);
+            last_status.set(Some((current_brightness, current_thrust, current_impact)));
+        }
+    };
+    let reset_session = move || {
+        session.update(|id| *id = id.wrapping_add(1));
+        busy.set(false);
+        connection.set(ConnectionState::Disconnected);
+        device_name.set("No sword selected".into());
+        firmware.set("No protocol information".into());
+        telemetry.set("Waiting for sensor data".into());
+        orientation.set([1.0, 0.0, 0.0, 0.0]);
+        last_status.set(None);
+    };
+    let controls_disabled = move || connection.get() != ConnectionState::Ready || busy.get();
+    let send = move |command: ApiCommand| {
+        if controls_disabled() {
+            return;
+        }
+        let id = session.get_untracked();
+        busy.set(true);
+        last_error.set(String::new());
+        spawn_local(async move {
+            let result = match write_command(command).await {
+                Ok(_)
+                    if matches!(
+                        command,
+                        ApiCommand::RestoreDefaults | ApiCommand::SetThresholds { .. }
+                    ) =>
+                {
+                    write_command(ApiCommand::GetStatus).await
+                }
+                result => result,
+            };
+            if session.get_untracked() == id {
+                busy.set(false);
+                match result {
+                    Ok(status) => apply_status(status),
+                    Err(error) => last_error.set(error.to_string()),
+                }
+            }
+        });
+    };
+
     let choose_device = move |_| {
+        if connection.get_untracked() != ConnectionState::Disconnected {
+            return;
+        }
         connection.set(ConnectionState::ChoosingDevice);
         last_error.set(String::new());
         let connection_deduper = deduper.clone();
+        connection_deduper.borrow_mut().reset();
+        let id = session.get_untracked();
         spawn_local(async move {
             connection.set(ConnectionState::Connecting);
             let result = BrowserConnection::connect(move |notification| match notification {
@@ -63,7 +128,7 @@ pub fn App() -> impl IntoView {
                     last_event.set(format!("Registration state {status}"));
                 }
                 SwordNotification::Disconnected => {
-                    connection.set(ConnectionState::Disconnected);
+                    reset_session();
                     last_error.set("The sword disconnected".into());
                 }
                 SwordNotification::Error(error) => last_error.set(error),
@@ -106,31 +171,36 @@ pub fn App() -> impl IntoView {
                         | Capabilities::PERSISTED_PROFILE
                         | Capabilities::GESTURE_SEQUENCE
                         | Capabilities::ORIENTATION_RESET;
-                    if let Some(info) = device.info {
-                        firmware.set(format!(
-                            "Firmware {} · protocol {}",
-                            firmware_version(info),
-                            protocol_version(info)
-                        ));
-                        if info.protocol_major != 1
-                            || info.protocol_minor != 0
-                            || !info.capabilities.contains(required)
-                        {
-                            connection.set(ConnectionState::Degraded);
-                            last_error.set(
-                                "The selected sword does not expose the complete v1.0 capabilities"
-                                    .into(),
-                            );
-                            return;
+                    let info = device.info;
+                    firmware.set(format!(
+                        "Firmware {} · protocol {}",
+                        firmware_version(info),
+                        protocol_version(info)
+                    ));
+                    if info.protocol_major != PROTOCOL_VERSION_MAJOR
+                        || info.protocol_minor != PROTOCOL_VERSION_MINOR
+                        || !info.capabilities.contains(required)
+                    {
+                        connection.set(ConnectionState::Degraded);
+                        last_error.set(
+                            "The selected sword does not support this companion's protocol".into(),
+                        );
+                        return;
+                    }
+                    let result = write_command(ApiCommand::GetStatus).await;
+                    if session.get_untracked() != id {
+                        return;
+                    }
+                    match result {
+                        Ok(status) => {
+                            apply_status(status);
+                            connection.set(ConnectionState::Ready);
+                            play(SoundEffect::Connect);
                         }
-                        connection.set(ConnectionState::Ready);
-                        play(SoundEffect::Connect);
-                        if let Err(error) = write_command(ApiCommand::GetStatus).await {
+                        Err(error) => {
+                            connection.set(ConnectionState::Degraded);
                             last_error.set(error.to_string());
                         }
-                    } else {
-                        connection.set(ConnectionState::Degraded);
-                        last_error.set("The selected sword has no v1.0 device information".into());
                     }
                 }
                 Err(error) => {
@@ -167,7 +237,7 @@ pub fn App() -> impl IntoView {
                     <button
                         class="action"
                         disabled=move || !capabilities.bluetooth || !capabilities.secure_origin
-                            || connection.get() == ConnectionState::Connecting
+                            || connection.get() != ConnectionState::Disconnected
                         on:click=choose_device
                     >
                         "Choose sword"
@@ -184,8 +254,7 @@ pub fn App() -> impl IntoView {
                             if let Err(error) = disconnect() {
                                 last_error.set(error.to_string());
                             } else {
-                                connection.set(ConnectionState::Disconnected);
-                                device_name.set("No sword selected".to_owned());
+                                reset_session();
                             }
                         }
                     >
@@ -195,6 +264,9 @@ pub fn App() -> impl IntoView {
                 <article class="status-card">
                     <h2>{move || device_name.get()}</h2>
                     <p>{move || firmware.get()}</p>
+                    <p>{move || last_status.get().map(|(brightness, thrust, impact)| {
+                        format!("Last device snapshot: brightness {brightness}, thrust {thrust}, impact {impact}")
+                    }).unwrap_or_default()}</p>
                     <p class="muted">"Open BLE registration is a convenience, not authentication."</p>
                 </article>
                 <article class="status-card telemetry-card">
@@ -244,72 +316,74 @@ pub fn App() -> impl IntoView {
                         type="range"
                         min="0"
                         max="255"
-                        value=move || brightness.get()
-                        disabled=move || connection.get() != ConnectionState::Ready
+                        prop:value=move || brightness.get()
+                        disabled=controls_disabled
                         on:input=move |event| {
-                            let value = event_target_value(&event).parse::<u8>().unwrap_or(255);
-                            brightness.set(value);
+                            if let Ok(value) = event_target_value(&event).parse::<u8>() {
+                                brightness.set(value);
+                            }
                         }
                         on:change=move |_| {
-                            let value = brightness.get();
-                            spawn_local(async move {
-                                if let Err(error) =
-                                    write_command(ApiCommand::SetBrightness { brightness: value }).await
-                                {
-                                    last_error.set(error.to_string());
-                                }
-                            });
+                            send(ApiCommand::SetBrightness { brightness: brightness.get() });
                         }
                     />
                     <strong>{move || brightness.get()}</strong>
                 </label>
                 <div class="button-row">
                     <button
-                        disabled=move || connection.get() != ConnectionState::Ready
+                        disabled=controls_disabled
                         on:click=move |_| {
-                            spawn_command(ApiCommand::TriggerAnimation {
+                            send(ApiCommand::TriggerAnimation {
                                 animation: LedAnimation::UpwardThrust,
                                 duration_ms: 0,
-                            }, last_error);
+                            });
                         }
                     >
                         "Test thrust"
                     </button>
                     <button
-                        disabled=move || connection.get() != ConnectionState::Ready
+                        disabled=controls_disabled
                         on:click=move |_| {
-                            spawn_command(ApiCommand::TriggerAnimation {
+                            send(ApiCommand::TriggerAnimation {
                                 animation: LedAnimation::DownwardSlash,
                                 duration_ms: 0,
-                            }, last_error);
+                            });
                         }
                     >
                         "Test slash"
                     </button>
                     <button
-                        disabled=move || connection.get() != ConnectionState::Ready
+                        disabled=controls_disabled
                         on:click=move |_| {
-                            spawn_command(ApiCommand::TriggerAnimation {
+                            send(ApiCommand::TriggerAnimation {
                                 animation: LedAnimation::ImpactHit,
                                 duration_ms: 0,
-                            }, last_error);
+                            });
                         }
                     >
                         "Test impact"
                     </button>
                     <button
-                        disabled=move || connection.get() != ConnectionState::Ready
+                        disabled=controls_disabled
                         on:click=move |_| {
-                            spawn_command(ApiCommand::SetLedMode {
+                            send(ApiCommand::SetLedMode {
                                 mode: heman_sword_sensor::led::LedControlMode::ManualOverride,
                                 color: RgbColor::GRAYSKULL_BLUE,
                                 duration_ms: 0,
-                            }, last_error);
+                            });
                         }
                     >
                         "Power blue"
                     </button>
                 </div>
+                <button disabled=controls_disabled on:click=move |_| send(ApiCommand::GetStatus)>
+                    "Refresh device settings"
+                </button>
+                <button disabled=controls_disabled on:click=move |_| send(ApiCommand::SetBrightness {
+                    brightness: brightness.get(),
+                })>
+                    "Apply brightness"
+                </button>
                 <p class="event-line">{move || last_event.get()}</p>
             </section>
 
@@ -317,7 +391,7 @@ pub fn App() -> impl IntoView {
                 <div>
                     <p class="eyebrow">"Motion"</p>
                     <h2 id="gesture-tuning">"Gesture thresholds"</h2>
-                    <p class="muted">"Values use the firmware's current raw-count units."</p>
+                    <p class="muted">"Thresholds use gravity-compensated accelerometer counts."</p>
                 </div>
                 <label class="range-control">
                     <span>"Thrust"</span>
@@ -325,9 +399,10 @@ pub fn App() -> impl IntoView {
                         type="number"
                         min="1"
                         max="32767"
-                        value=move || thrust_threshold.get()
+                        prop:value=move || thrust_threshold.get()
+                        disabled=move || busy.get()
                         on:input=move |event| {
-                            thrust_threshold.set(event_target_value(&event).parse().unwrap_or(50));
+                            thrust_threshold.set(event_target_value(&event).parse().unwrap_or(0));
                         }
                     />
                     <strong>{move || thrust_threshold.get()}</strong>
@@ -338,28 +413,30 @@ pub fn App() -> impl IntoView {
                         type="number"
                         min="2"
                         max="32767"
-                        value=move || impact_threshold.get()
+                        prop:value=move || impact_threshold.get()
+                        disabled=move || busy.get()
                         on:input=move |event| {
-                            impact_threshold.set(event_target_value(&event).parse().unwrap_or(300));
+                            impact_threshold.set(event_target_value(&event).parse().unwrap_or(0));
                         }
                     />
                     <strong>{move || impact_threshold.get()}</strong>
                 </label>
                 <div class="button-row">
                     <button
-                        disabled=move || connection.get() != ConnectionState::Ready
+                        disabled=move || controls_disabled()
                             || thrust_threshold.get() <= 0
                             || impact_threshold.get() <= thrust_threshold.get()
                         on:click=move |_| {
-                            spawn_command(ApiCommand::SetThresholds {
+                            send(ApiCommand::SetThresholds {
                                 thrust_threshold: thrust_threshold.get(),
                                 impact_threshold: impact_threshold.get(),
-                            }, last_error);
+                            });
                         }
                     >
                         "Apply thresholds"
                     </button>
-                    <button on:click=move |_| {
+                    <button disabled=move || busy.get() || thrust_threshold.get() <= 0
+                        || impact_threshold.get() <= thrust_threshold.get() on:click=move |_| {
                         let profile = LocalProfile {
                             brightness: brightness.get(),
                             thrust_threshold: thrust_threshold.get(),
@@ -373,6 +450,20 @@ pub fn App() -> impl IntoView {
                         }
                     }>
                         "Save local profile"
+                    </button>
+                    <button disabled=move || busy.get() on:click=move |_| {
+                        match crate::storage::profile::load() {
+                            Ok(Some(local)) => {
+                                brightness.set(local.brightness);
+                                thrust_threshold.set(local.thrust_threshold);
+                                impact_threshold.set(local.impact_threshold);
+                                last_error.set(String::new());
+                            }
+                            Ok(None) => last_error.set("No local profile has been saved".into()),
+                            Err(error) => last_error.set(format!("Profile load failed: {error:?}")),
+                        }
+                    }>
+                        "Load local values as drafts"
                     </button>
                 </div>
             </section>
@@ -388,63 +479,60 @@ pub fn App() -> impl IntoView {
                 </div>
                 <div class="button-row">
                     <button
-                        disabled=move || connection.get() != ConnectionState::Ready
-                        on:click=move |_| spawn_command(
+                        disabled=controls_disabled
+                        on:click=move |_| send(
                             ApiCommand::CalibrateImu { mode: 0 },
-                            last_error,
                         )
                     >
                         "Calibrate IMU"
                     </button>
                     <button
-                        disabled=move || connection.get() != ConnectionState::Ready
-                        on:click=move |_| spawn_command(ApiCommand::ResetOrientation, last_error)
+                        disabled=controls_disabled
+                        on:click=move |_| send(ApiCommand::ResetOrientation)
                     >
                         "Reset orientation"
                     </button>
                     <button
-                        disabled=move || connection.get() != ConnectionState::Ready
-                        on:click=move |_| spawn_command(ApiCommand::SaveProfile, last_error)
+                        disabled=controls_disabled
+                        on:click=move |_| send(ApiCommand::SaveProfile)
                     >
                         "Save firmware profile"
                     </button>
                     <button
-                        disabled=move || connection.get() != ConnectionState::Ready
-                        on:click=move |_| spawn_command(
+                        disabled=controls_disabled
+                        on:click=move |_| send(
                             ApiCommand::SetTelemetryRate {
                                 rate: heman_sword_sensor::companion_api::TelemetryRate::TenHz,
                             },
-                            last_error,
                         )
                     >
                         "Telemetry 10 Hz"
                     </button>
                     <button
-                        disabled=move || connection.get() != ConnectionState::Ready
-                        on:click=move |_| spawn_command(
+                        disabled=controls_disabled
+                        on:click=move |_| send(
                             ApiCommand::SetTelemetryRate {
                                 rate: heman_sword_sensor::companion_api::TelemetryRate::TwentyHz,
                             },
-                            last_error,
                         )
                     >
                         "Telemetry 20 Hz"
                     </button>
                     <button
-                        disabled=move || connection.get() != ConnectionState::Ready
-                        on:click=move |_| spawn_command(ApiCommand::RestoreDefaults, last_error)
+                        disabled=controls_disabled
+                        on:click=move |_| send(ApiCommand::RestoreDefaults)
                     >
                         "Restore defaults"
                     </button>
                     <button
-                        disabled=move || connection.get() != ConnectionState::Ready
-                        on:click=move |_| spawn_command(ApiCommand::RegisterApplication, last_error)
+                        disabled=controls_disabled
+                        on:click=move |_| send(ApiCommand::RegisterApplication)
                     >
                         "Register app"
                     </button>
                     <button
-                        disabled=move || connection.get() != ConnectionState::Ready
-                        on:click=move |_| spawn_command(ApiCommand::ForgetApplication, last_error)
+                        disabled=controls_disabled
+                        on:click=move |_| send(ApiCommand::ForgetApplication)
                     >
                         "Forget app"
                     </button>
@@ -459,12 +547,4 @@ pub fn App() -> impl IntoView {
             </Show>
         </main>
     }
-}
-
-fn spawn_command(command: ApiCommand, error: RwSignal<String>) {
-    spawn_local(async move {
-        if let Err(failure) = write_command(command).await {
-            error.set(failure.to_string());
-        }
-    });
 }

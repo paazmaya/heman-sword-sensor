@@ -1,3 +1,3 @@
-//! Browser-local profile persistence and schema migration.
+//! Browser-local profile persistence.
 
 pub mod profile;

@@ -194,6 +194,11 @@ pub(crate) enum StorageCommand {
         transaction_id: u16,
         action: RuntimeAction,
     },
+    PersistCalibration {
+        epoch: u32,
+        transaction_id: u16,
+        bias: [i16; 3],
+    },
 }
 
 pub(crate) static STORAGE_CHANNEL: Channel<CriticalSectionRawMutex, StorageCommand, 4> =
@@ -242,7 +247,7 @@ impl CommandTarget for BleCommandTarget {
             warn!("LED command queue full; command rejected");
         } else {
             record_desired_led_action(action);
-            crate::PROFILE_DIRTY.store(true, Ordering::Relaxed);
+            crate::mark_profile_changed();
         }
         accepted
     }
@@ -264,17 +269,16 @@ impl CommandTarget for BleCommandTarget {
     fn set_thresholds(&mut self, thrust: i16, impact: i16) {
         ACTIVE_THRUST_THRESHOLD.store(thrust, Ordering::Relaxed);
         ACTIVE_IMPACT_THRESHOLD.store(impact, Ordering::Relaxed);
-        crate::PROFILE_DIRTY.store(true, Ordering::Relaxed);
+        crate::mark_profile_changed();
     }
 
     fn set_telemetry_rate(&mut self, rate: heman_sword_sensor::companion_api::TelemetryRate) {
         ACTIVE_TELEMETRY_RATE.store(rate as u8, Ordering::Relaxed);
-        crate::PROFILE_DIRTY.store(true, Ordering::Relaxed);
+        crate::mark_profile_changed();
     }
 
     fn reset_orientation(&mut self) {
         RESET_ORIENTATION_REQUESTED.store(true, Ordering::Release);
-        crate::PROFILE_DIRTY.store(true, Ordering::Relaxed);
     }
 
     fn status(&self, transaction_id: u16) -> ApiEvent {
@@ -530,7 +534,6 @@ pub(crate) async fn ble_task(
         info!("🔌 BLE central disconnected – restarting advertising");
         CONNECTION_EPOCH.fetch_add(1, Ordering::Relaxed);
         EVENT_CHANNEL.clear();
-        STORAGE_CHANNEL.clear();
         if bonded_mac.is_none() {
             pairing_open = false;
         }

@@ -1,4 +1,4 @@
-//! Canonical v1.0 BLE command and event protocol.
+//! Canonical BLE command and event protocol.
 //!
 //! Every packet is 16 bytes: `[opcode, payload_len, transaction_id:u16,
 //! payload..., zero padding]`. Transaction IDs correlate one command with its
@@ -236,7 +236,7 @@ impl ApiCommand {
         buf
     }
 
-    /// Parse a v1.0 command and its transaction ID.
+    /// Parse a command and its transaction ID.
     pub fn parse(raw: &[u8]) -> Result<(u16, Self), CommandParseError> {
         let opcode = raw.first().copied().unwrap_or(0);
         let transaction_id = raw
@@ -382,7 +382,7 @@ pub enum ApiEvent {
         sequence: u16,
         /// Firmware uptime in milliseconds.
         uptime_ms: u32,
-        /// Peak absolute raw acceleration.
+        /// Peak absolute gravity-compensated accelerometer count, saturated at `i16::MAX`.
         peak_accel: i16,
     },
     /// Correlated runtime snapshot.
@@ -491,7 +491,7 @@ impl ApiEvent {
         buf
     }
 
-    /// Parse a v1.0 event.
+    /// Parse an event.
     pub fn parse(raw: &[u8]) -> Option<Self> {
         if raw.len() < TLV_HEADER_SIZE {
             return None;
