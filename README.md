@@ -59,12 +59,13 @@ Browser-local values can be loaded as drafts without changing the sword. A
 command whose write or firmware reply times out is not retried automatically:
 refresh device settings or reconnect before deciding whether to repeat it.
 
-The optional browser regression suite uses Chromium with mocked BLE:
+The optional browser regression suite uses Playwright Test on Node.js 26 and
+runs the built companion in Chromium with mocked BLE:
 
 ```sh
 (cd companion && trunk build --release)
 npm --prefix companion/tests ci
-(cd companion/tests && npx playwright install chromium && npm test)
+(cd companion/tests && npx playwright install --only-shell chromium && npm test)
 ```
 
 API documentation includes both crates:
@@ -117,17 +118,17 @@ of reporting success without writing. `BondedDeviceFull` encodes the actual
 22-byte flash envelope (including magic), and decoding can reject invalid data;
 the previous 21-byte helper format was inconsistent with firmware storage.
 
-| Location                                         | Responsibility                                                      |
-| ------------------------------------------------ | ------------------------------------------------------------------- |
-| `src/lib.rs`                                     | Crate documentation, feature gates, re-exports                      |
-| `src/sensor.rs`, `src/motion.rs`                 | Sensor codecs/units and gesture rules                               |
-| `src/led.rs`, `src/fusion.rs`                    | Animation/PWM encoding and Madgwick orientation                     |
-| `src/api.rs`, `src/control.rs`                   | BLE wire codecs and command dispatch/outcomes                       |
-| `src/nfc.rs`, `src/pairing.rs`, `src/storage.rs` | Local tag identity, registration, flash records                     |
-| `src/main.rs`                                    | Composition, task wiring, IMU sampling and diagnostics              |
-| `src/firmware/board.rs`, `ble.rs`                | Board/IMU setup and GATT/advertising                                |
-| `src/firmware/flash.rs`, `led.rs`, `nfc.rs`      | Ordered storage processing, PWM output, NFC boot gate               |
-| `tests/`                                         | Host regressions and protocol/persistence scenarios                 |
+| Location                                         | Responsibility                                         |
+| ------------------------------------------------ | ------------------------------------------------------ |
+| `src/lib.rs`                                     | Crate documentation, feature gates, re-exports         |
+| `src/sensor.rs`, `src/motion.rs`                 | Sensor codecs/units and gesture rules                  |
+| `src/led.rs`, `src/fusion.rs`                    | Animation/PWM encoding and Madgwick orientation        |
+| `src/api.rs`, `src/control.rs`                   | BLE wire codecs and command dispatch/outcomes          |
+| `src/nfc.rs`, `src/pairing.rs`, `src/storage.rs` | Local tag identity, registration, flash records        |
+| `src/main.rs`                                    | Composition, task wiring, IMU sampling and diagnostics |
+| `src/firmware/board.rs`, `ble.rs`                | Board/IMU setup and GATT/advertising                   |
+| `src/firmware/flash.rs`, `led.rs`, `nfc.rs`      | Ordered storage processing, PWM output, NFC boot gate  |
+| `tests/`                                         | Host regressions and protocol/persistence scenarios    |
 
 Boot initializes the board, IMU, SoftDevice, and GATT server. A validated
 stored registration enables whitelist advertising immediately; without one,
@@ -391,21 +392,21 @@ are not credentials.
 Send zero padding; bytes outside the declared payload are ignored, not
 authenticated, and do not change the command.
 
-| Opcode | Command            | Payload length | Payload in wire order                                   |
-| ------ | ------------------ | -------------- | ------------------------------------------------------- |
-| `01`   | SetLedMode         | 6              | `mode:u8, r:u8, g:u8, b:u8, duration_ms:u16`            |
-| `02`   | SetBrightness      | 1              | `brightness:u8` (0–255)                                 |
-| `03`   | TriggerAnimation   | 3 or 6         | `animation:u8, duration_ms:u16[, r:u8, g:u8, b:u8]`     |
-| `04`   | SetThresholds      | 4              | `thrust:i16, impact:i16` in gravity-compensated counts; require `0 < thrust < impact` |
-| `05`   | GetStatus          | 0              | Empty; requests ACK and DeviceStatus                    |
-| `06`   | ClearBondedDevices | 0              | Empty; erase stored registration and reopen advertising |
-| `07`   | RegisterApplication| 0              | Persist onboarding completion                            |
-| `08`   | ForgetApplication  | 0              | Commit a marker so the persisted runtime profile is not loaded |
-| `09`   | SaveProfile        | 0              | Persist current runtime settings                         |
-| `0A`   | ResetOrientation   | 0              | Use the current quaternion as display origin             |
-| `0B`   | CalibrateImu       | 1              | `mode:u8` (currently `0`)                                 |
-| `0C`   | SetTelemetryRate   | 1              | `rate:u8` (`0` = 10 Hz, `1` = 20 Hz)                     |
-| `0D`   | RestoreDefaults    | 0              | Restore and persist the default runtime profile          |
+| Opcode | Command             | Payload length | Payload in wire order                                                                 |
+| ------ | ------------------- | -------------- | ------------------------------------------------------------------------------------- |
+| `01`   | SetLedMode          | 6              | `mode:u8, r:u8, g:u8, b:u8, duration_ms:u16`                                          |
+| `02`   | SetBrightness       | 1              | `brightness:u8` (0–255)                                                               |
+| `03`   | TriggerAnimation    | 3 or 6         | `animation:u8, duration_ms:u16[, r:u8, g:u8, b:u8]`                                   |
+| `04`   | SetThresholds       | 4              | `thrust:i16, impact:i16` in gravity-compensated counts; require `0 < thrust < impact` |
+| `05`   | GetStatus           | 0              | Empty; requests ACK and DeviceStatus                                                  |
+| `06`   | ClearBondedDevices  | 0              | Empty; erase stored registration and reopen advertising                               |
+| `07`   | RegisterApplication | 0              | Persist onboarding completion                                                         |
+| `08`   | ForgetApplication   | 0              | Commit a marker so the persisted runtime profile is not loaded                        |
+| `09`   | SaveProfile         | 0              | Persist current runtime settings                                                      |
+| `0A`   | ResetOrientation    | 0              | Use the current quaternion as display origin                                          |
+| `0B`   | CalibrateImu        | 1              | `mode:u8` (currently `0`)                                                             |
+| `0C`   | SetTelemetryRate    | 1              | `rate:u8` (`0` = 10 Hz, `1` = 20 Hz)                                                  |
+| `0D`   | RestoreDefaults     | 0              | Restore and persist the default runtime profile                                       |
 
 Mode IDs: `0` AutoMotion, `1` ManualOverride (solid RGB).
 Animation IDs: `0` Off, `1` IdleBreathing, `2` UpwardThrust,
@@ -415,13 +416,13 @@ For TriggerAnimation, omitted RGB defaults to white; RGB is used only for
 SolidColor and ignored for other animation IDs. Both payload forms are accepted
 for every valid animation ID.
 
-| Opcode | Event        | Payload length | Payload in wire order                                                      |
-| ------ | ------------ | -------------- | -------------------------------------------------------------------------- |
-| `80`   | CommandAck   | 2              | `command_opcode:u8, status:u8`                                             |
-| `81`   | GestureEvent | 9              | `animation:u8, sequence:u16, uptime_ms:u32, peak_accel:i16` (absolute gravity-compensated count, saturated at `32767`) |
-| `82`   | DeviceStatus | 8              | `pairing:u8, mode:u8, animation:u8, brightness:u8, thrust:i16, impact:i16` |
-| `83`   | CalibrationStatus | 2         | `state:u8, result:u8`                                                       |
-| `84`   | ProfileStatus | 3             | `profile_version:u8, dirty:u8, result:u8`                                   |
+| Opcode | Event             | Payload length | Payload in wire order                                                                                                  |
+| ------ | ----------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `80`   | CommandAck        | 2              | `command_opcode:u8, status:u8`                                                                                         |
+| `81`   | GestureEvent      | 9              | `animation:u8, sequence:u16, uptime_ms:u32, peak_accel:i16` (absolute gravity-compensated count, saturated at `32767`) |
+| `82`   | DeviceStatus      | 8              | `pairing:u8, mode:u8, animation:u8, brightness:u8, thrust:i16, impact:i16`                                             |
+| `83`   | CalibrationStatus | 2              | `state:u8, result:u8`                                                                                                  |
+| `84`   | ProfileStatus     | 3              | `profile_version:u8, dirty:u8, result:u8`                                                                              |
 
 ACK status codes remain `0` Ok, `1` InvalidOpcode, `2` InvalidLength,
 `3` InvalidParam, `4` QueueOrStorageError. These are distinct from pairing-status
@@ -468,13 +469,13 @@ bash scripts/check-firmware.sh target/thumbv7em-none-eabihf/release/heman_sword_
 
 `.cargo/config.toml` supplies Cortex-M/defmt linker flags; `memory.x` reserves:
 
-| Region                       | Address range (end exclusive) |
-| ---------------------------- | ----------------------------- |
-| S140 flash reservation       | `0x00000000..0x00027000`      |
-| Application flash            | `0x00027000..0x000ED000`      |
-| Runtime profile pages (A/B)  | `0x000ED000..0x000EF000`      |
-| Retained registration page   | `0x000EF000..0x000F0000`      |
-| Application RAM              | `0x20010000..0x20040000`      |
+| Region                      | Address range (end exclusive) |
+| --------------------------- | ----------------------------- |
+| S140 flash reservation      | `0x00000000..0x00027000`      |
+| Application flash           | `0x00027000..0x000ED000`      |
+| Runtime profile pages (A/B) | `0x000ED000..0x000EF000`      |
+| Retained registration page  | `0x000EF000..0x000F0000`      |
+| Application RAM             | `0x20010000..0x20040000`      |
 
 The app starts at `0x27000` to match the Seeed XIAO nRF52840 Sense USB
 bootloader's S140 7.3.0 layout. The pinned `nrf-softdevice-s140` bindings use

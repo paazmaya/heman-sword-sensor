@@ -71,11 +71,16 @@ jobs:
           RUSTDOCFLAGS='-D warnings -D missing_docs' cargo doc --locked -p heman-sword-companion --no-deps
           cd companion && trunk build --release
 
+      - name: Set up Node.js for companion browser tests
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: companion/tests/.node-version
+
       - name: Companion browser regression tests
         working-directory: companion/tests
         run: |
           npm ci --ignore-scripts
-          npx --no-install playwright install --with-deps chromium
+          npx --no-install playwright install --with-deps --only-shell chromium
           npm test
 
       # Build and inspect the ARM ELF layout before accepting firmware changes.
