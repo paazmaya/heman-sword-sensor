@@ -55,7 +55,7 @@ impl SensorData {
     /// Serialize to a 12-byte array suitable for a BLE characteristic value.
     ///
     /// ```
-    /// use xiao_nrf52840_sword::SensorData;
+    /// use heman_sword_sensor::SensorData;
     /// let sample = SensorData::new(0x1234, -2, 0, 0, 0, 0);
     /// let bytes = sample.to_bytes();
     /// assert_eq!(&bytes[..4], &[0x34, 0x12, 0xFE, 0xFF]);

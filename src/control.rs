@@ -1,7 +1,7 @@
 //! Small, deterministic command-to-action seam shared by BLE and host tests.
 //!
 //! ```
-//! use xiao_nrf52840_sword::{api::ApiCommand, control::led_action, led::LedEngine};
+//! use heman_sword_sensor::{api::ApiCommand, control::led_action, led::LedEngine};
 //! let command = ApiCommand::parse(&[2, 1, 128]).expect("valid brightness command");
 //! let mut engine = LedEngine::new();
 //! led_action(&command).expect("LED action").apply(&mut engine);

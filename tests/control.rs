@@ -1,4 +1,4 @@
-use xiao_nrf52840_sword::{
+use heman_sword_sensor::{
     api::{ApiCommand, ApiEvent, ApiStatus, OP_CLEAR_BONDED_DEVICES},
     control::{dispatch, led_action, CommandTarget, DispatchError, LedAction},
     led::{LedAnimation, LedControlMode, LedEngine, RgbColor},
@@ -238,7 +238,7 @@ fn manual_mode_action_changes_engine_and_holds_requested_color() {
     assert_eq!(engine.control_mode(), LedControlMode::ManualOverride);
     assert_eq!(
         engine.tick(20),
-        [RgbColor::new(10, 20, 30); xiao_nrf52840_sword::led::NUM_LEDS]
+        [RgbColor::new(10, 20, 30); heman_sword_sensor::led::NUM_LEDS]
     );
 
     LedAction::MotionGesture(LedAnimation::UpwardThrust).apply(&mut engine);

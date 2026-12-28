@@ -7,7 +7,7 @@ fail() {
   exit 1
 }
 
-image="${1:-target/thumbv7em-none-eabihf/release/xiao_nrf52840_sword}"
+image="${1:-target/thumbv7em-none-eabihf/release/heman_sword_sensor}"
 host=$(rustc -vV | sed -n 's/^host: //p')
 tools="$(rustc --print sysroot)/lib/rustlib/$host/bin"
 for tool in llvm-readobj llvm-objdump llvm-nm llvm-size; do

@@ -8,7 +8,7 @@ use embassy_nrf::{
     pwm::{Config as PwmConfig, Prescaler, SequenceConfig, SequencePwm, SingleSequencer},
 };
 use embassy_time::Timer;
-use xiao_nrf52840_sword::led::{
+use heman_sword_sensor::led::{
     encode_ws2812_pwm, LedControlMode, LedEngine, LED_FRAME_INTERVAL_MS, PWM_BUFFER_WORDS,
     PWM_MAX_DUTY,
 };

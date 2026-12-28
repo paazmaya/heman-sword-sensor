@@ -264,7 +264,7 @@ impl LedEngine {
     /// before returning to breathing (or Off for MotionStop) on that tick.
     ///
     /// ```
-    /// use xiao_nrf52840_sword::led::{LedAnimation, LedEngine, RgbColor, TIP_START};
+    /// use heman_sword_sensor::led::{LedAnimation, LedEngine, RgbColor, TIP_START};
     /// let mut engine = LedEngine::new();
     /// engine.start_animation(LedAnimation::UpwardThrust, Some(200));
     /// assert_eq!(engine.tick(200)[TIP_START], RgbColor::BLACK);

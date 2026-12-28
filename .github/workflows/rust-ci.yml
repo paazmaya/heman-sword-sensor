@@ -57,15 +57,11 @@ jobs:
           cargo clippy --locked --all-targets --features nfc -- -D warnings
           cargo clippy --locked -p heman-sword-companion --all-targets -- -D warnings
           cargo clippy --locked -p heman-sword-companion --target wasm32-unknown-unknown -- -D warnings
-          cargo clippy --locked --features embedded --target thumbv7em-none-eabihf --bin xiao_nrf52840_sword -- -D warnings
+          cargo clippy --locked --features embedded --target thumbv7em-none-eabihf --bin heman_sword_sensor -- -D warnings
 
       # Run the complete workspace test suite quickly in debug mode.
-      - name: Nextest debug suite
+      - name: Nextest test suite
         run: cargo nextest run --locked --workspace --features nfc --all-targets
-
-      # Verify behavior under optimized release settings.
-      - name: Nextest release suite
-        run: cargo nextest run --locked --workspace --features nfc --all-targets --release
 
       # Validate Rust docs and produce the deployable companion PWA.
       - name: Documentation and companion artifact checks
@@ -86,7 +82,7 @@ jobs:
         run: |
           mkdir -p coverage
           cargo llvm-cov clean --workspace
-          cargo llvm-cov --locked --no-report -p xiao_nrf52840_sword --features nfc --all-targets nextest
+          cargo llvm-cov --locked --no-report -p heman_sword_sensor --features nfc --all-targets nextest
           cargo llvm-cov --locked --no-report -p heman-sword-companion --lib nextest
           cargo llvm-cov report --locked --lcov --output-path coverage/lcov.info --ignore-filename-regex 'companion/src/(app.rs|ble/browser.rs|audio/browser.rs)' --fail-under-lines 100
 

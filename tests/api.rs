@@ -1,10 +1,10 @@
 mod tlv_api_tests {
-    use xiao_nrf52840_sword::api::{
+    use heman_sword_sensor::api::{
         ApiCommand, ApiEvent, ApiStatus, EVT_COMMAND_ACK, EVT_DEVICE_STATUS, EVT_GESTURE,
         OP_CLEAR_BONDED_DEVICES, OP_GET_STATUS, OP_SET_BRIGHTNESS, OP_SET_LED_MODE,
         OP_SET_THRESHOLDS, OP_TRIGGER_ANIMATION, TLV_PACKET_SIZE,
     };
-    use xiao_nrf52840_sword::led::{LedAnimation, LedControlMode, RgbColor};
+    use heman_sword_sensor::led::{LedAnimation, LedControlMode, RgbColor};
 
     #[test]
     fn status_codes_match_literal_wire_mapping() {

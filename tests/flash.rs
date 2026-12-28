@@ -1,6 +1,6 @@
 #[cfg(feature = "nfc")]
 mod flash_address_tests {
-    use xiao_nrf52840_sword::pairing::{
+    use heman_sword_sensor::pairing::{
         FLASH_BONDED_DEVICE_SIZE, FLASH_BONDED_DEVICE_START, FLASH_RECORD_SIZE, MAX_BONDED_DEVICES,
     };
 

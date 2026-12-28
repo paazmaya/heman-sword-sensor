@@ -1,7 +1,7 @@
 #[cfg(feature = "nfc")]
 mod ble_whitelist_tests {
-    use xiao_nrf52840_sword::pairing::{bonded_devices_contain, record_authenticates, BleConfig};
-    use xiao_nrf52840_sword::BondedDevice;
+    use heman_sword_sensor::pairing::{bonded_devices_contain, record_authenticates, BleConfig};
+    use heman_sword_sensor::BondedDevice;
 
     #[test]
     fn test_open_config_no_whitelist_no_mac() {
@@ -81,7 +81,7 @@ mod ble_whitelist_tests {
 
 #[cfg(feature = "nfc")]
 mod nfc_state_tests {
-    use xiao_nrf52840_sword::nfc::{get_field_state, NfcFieldState};
+    use heman_sword_sensor::nfc::{get_field_state, NfcFieldState};
 
     /// On the host the ACTIVATED_UID static is never written, so
     /// get_field_state() must always return Idle.
@@ -97,8 +97,8 @@ mod nfc_state_tests {
 
 #[cfg(feature = "nfc")]
 mod pairing_mac_tests {
-    use xiao_nrf52840_sword::pairing::{make_flash_record, parse_flash_record};
-    use xiao_nrf52840_sword::BondedDevice;
+    use heman_sword_sensor::pairing::{make_flash_record, parse_flash_record};
+    use heman_sword_sensor::BondedDevice;
 
     /// Simulates what happens when the mobile app writes a real MAC via the
     /// pairing_mac characteristic: we create a BondedDevice, write it to a

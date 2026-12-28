@@ -3,7 +3,7 @@ use core::{
     pin::pin,
     task::{Context, Poll, Waker},
 };
-use xiao_nrf52840_sword::{
+use heman_sword_sensor::{
     storage::{
         clear_devices_async, decode_full_padded, store_device_async, AsyncBondedDeviceBackend,
         StorageError, FLASH_BONDED_DEVICE_SIZE, FLASH_BONDED_DEVICE_START, FULL_RECORD_PADDED_SIZE,

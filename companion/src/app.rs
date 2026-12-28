@@ -2,12 +2,12 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use leptos::{prelude::*, task::spawn_local};
-use xiao_nrf52840_sword::{
+use heman_sword_sensor::{
     api::ApiEvent,
     companion_api::CompanionEvent,
     led::{LedAnimation, RgbColor},
 };
+use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
     audio::{
@@ -51,21 +51,20 @@ pub fn App() -> impl IntoView {
         let connection_deduper = deduper.clone();
         spawn_local(async move {
             connection.set(ConnectionState::Connecting);
-            let result =
-                BrowserConnection::connect(move |notification| match notification {
-                    SwordNotification::Sensor(values) => {
-                        telemetry.set(format!(
-                            "A {} / {} / {} · G {} / {} / {}",
-                            values[0], values[1], values[2], values[3], values[4], values[5]
-                        ));
-                    }
-                    SwordNotification::Orientation(values) => orientation.set(values),
-                    SwordNotification::PairingStatus(status) => {
-                        last_event.set(format!("Registration state {status}"));
-                    }
-                    SwordNotification::Event(event) => {
-                        let mut deduper = connection_deduper.borrow_mut();
-                        match event {
+            let result = BrowserConnection::connect(move |notification| match notification {
+                SwordNotification::Sensor(values) => {
+                    telemetry.set(format!(
+                        "A {} / {} / {} · G {} / {} / {}",
+                        values[0], values[1], values[2], values[3], values[4], values[5]
+                    ));
+                }
+                SwordNotification::Orientation(values) => orientation.set(values),
+                SwordNotification::PairingStatus(status) => {
+                    last_event.set(format!("Registration state {status}"));
+                }
+                SwordNotification::Event(event) => {
+                    let mut deduper = connection_deduper.borrow_mut();
+                    match event {
                         SwordEvent::Legacy(ApiEvent::GestureEvent { animation_id, .. }) => {
                             if let Some(effect) = effect_for_animation(animation_id) {
                                 play(effect);
@@ -83,20 +82,22 @@ pub fn App() -> impl IntoView {
                         SwordEvent::Companion(CompanionEvent::CalibrationStatus {
                             state: 2,
                             result,
-                        }) => play(if result
-                            == xiao_nrf52840_sword::companion_api::CalibrationResult::Success
-                        {
-                            SoundEffect::CalibrationSuccess
-                        } else {
-                            SoundEffect::CalibrationFailure
-                        }),
+                        }) => play(
+                            if result
+                                == heman_sword_sensor::companion_api::CalibrationResult::Success
+                            {
+                                SoundEffect::CalibrationSuccess
+                            } else {
+                                SoundEffect::CalibrationFailure
+                            },
+                        ),
                         _ => {}
                     }
-                        drop(deduper);
-                        last_event.set(event_label(event));
-                    }
-                })
-                .await;
+                    drop(deduper);
+                    last_event.set(event_label(event));
+                }
+            })
+            .await;
             match result {
                 Ok(device) => {
                     device_name.set(device.name);
@@ -262,7 +263,7 @@ pub fn App() -> impl IntoView {
                         disabled=move || connection.get() != ConnectionState::Ready
                         on:click=move |_| {
                             spawn_command(ApiCommand::SetLedMode {
-                                mode: xiao_nrf52840_sword::led::LedControlMode::ManualOverride,
+                                mode: heman_sword_sensor::led::LedControlMode::ManualOverride,
                                 color: RgbColor::GRAYSKULL_BLUE,
                                 duration_ms: 0,
                             }, last_error);

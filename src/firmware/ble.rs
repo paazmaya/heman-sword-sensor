@@ -15,6 +15,13 @@ use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal,
 };
 use embassy_time::{with_timeout, Duration, Timer};
+use heman_sword_sensor::{
+    api::{ApiEvent, TLV_PACKET_SIZE},
+    companion_api::{Capabilities, DeviceInfo, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR},
+    control::{dispatch, CommandTarget, LedAction},
+    get_nfc_pairing_status,
+    pairing::is_valid_ble_mac,
+};
 use nrf_softdevice::{
     ble::{
         advertisement_builder::{
@@ -27,13 +34,6 @@ use nrf_softdevice::{
     Softdevice,
 };
 use static_cell::StaticCell;
-use xiao_nrf52840_sword::{
-    api::{ApiEvent, TLV_PACKET_SIZE},
-    companion_api::{Capabilities, DeviceInfo, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR},
-    control::{dispatch, CommandTarget, LedAction},
-    get_nfc_pairing_status,
-    pairing::is_valid_ble_mac,
-};
 
 // Custom 128-bit service UUID: he-man-sword-sensor
 //   Service UUID:          6e400001-b5a3-f393-e0a9-e50e24dcca9e

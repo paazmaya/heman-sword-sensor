@@ -1,11 +1,11 @@
 mod led_engine_tests {
-    use xiao_nrf52840_sword::led::{
+    use heman_sword_sensor::led::{
         encode_ws2812_pwm, LedAnimation, LedControlMode, LedEngine, RgbColor, BITS_PER_LED,
         BLADE_SIDE_LEDS, DURATION_IMPACT_MS, DURATION_MOTION_STOP_MS, DURATION_SLASH_MS,
         DURATION_THRUST_MS, LED_FRAME_INTERVAL_MS, NUM_LEDS, PWM_BUFFER_WORDS, PWM_POLARITY_BIT,
         PWM_RESET_WORD, PWM_T0H_WORD, PWM_T1H_WORD, RESET_SLOTS, TIP_LEDS, TIP_START, WHITE_CAP,
     };
-    use xiao_nrf52840_sword::{
+    use heman_sword_sensor::{
         detect_sword_gesture, detect_sword_gesture_with_thresholds, SensorData, IMPACT_THRESHOLD,
         THRUST_THRESHOLD,
     };

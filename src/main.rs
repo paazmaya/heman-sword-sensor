@@ -51,7 +51,7 @@ use nrf_softdevice::{raw, Flash as SdFlash, Softdevice};
 use panic_probe as _;
 
 // Lib re-exports
-use xiao_nrf52840_sword::{
+use heman_sword_sensor::{
     api::{ApiEvent, TLV_PACKET_SIZE},
     control::LedAction as LedCommand,
     detect_sword_gesture_with_thresholds,

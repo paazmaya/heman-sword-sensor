@@ -3,7 +3,7 @@
 use defmt::info;
 use embassy_nrf::nfct::NfcT;
 use embassy_time::{Duration, Timer};
-use xiao_nrf52840_sword::{
+use heman_sword_sensor::{
     nfc::{parse_nfct_uid, store_activated_uid},
     set_nfc_pairing_status, NfcPairingStatus,
 };

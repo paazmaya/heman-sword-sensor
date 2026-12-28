@@ -1,6 +1,6 @@
 #[cfg(feature = "nfc")]
 mod nfc_uid_tests {
-    use xiao_nrf52840_sword::nfc::{extract_uid_from_nfct, parse_nfct_uid};
+    use heman_sword_sensor::nfc::{extract_uid_from_nfct, parse_nfct_uid};
 
     // -----------------------------------------------------------------------
     // extract_uid_from_nfct

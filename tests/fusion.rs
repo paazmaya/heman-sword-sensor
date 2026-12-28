@@ -1,6 +1,6 @@
 mod madgwick_fusion_tests {
-    use xiao_nrf52840_sword::fusion::{fast_inv_sqrt, fast_sqrt, MadgwickAhrs, Quaternion};
-    use xiao_nrf52840_sword::SensorData;
+    use heman_sword_sensor::fusion::{fast_inv_sqrt, fast_sqrt, MadgwickAhrs, Quaternion};
+    use heman_sword_sensor::SensorData;
 
     #[test]
     fn test_quaternion_identity_and_normalization() {

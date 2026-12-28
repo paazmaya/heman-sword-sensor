@@ -3,7 +3,7 @@ members = [".", "companion"]
 default-members = ["."]
 
 [package]
-name = "xiao_nrf52840_sword"
+name = "heman_sword_sensor"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.92"
@@ -16,7 +16,7 @@ categories = ["embedded", "no-std"]
 publish = false
 
 [features]
-default = []
+default = ["nfc"]
 std = []
 # Embedded feature: enables all embedded-specific dependencies
 embedded = [
@@ -41,7 +41,7 @@ embedded = [
 nfc = []
 
 [[bin]]
-name = "xiao_nrf52840_sword"
+name = "heman_sword_sensor"
 required-features = ["embedded"]
 test = false # Exclude binary from test suite (lib-only tests)
 

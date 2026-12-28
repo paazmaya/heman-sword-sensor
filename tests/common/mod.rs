@@ -1,4 +1,4 @@
-use xiao_nrf52840_sword::storage::{BondedDeviceBackend, StorageError};
+use heman_sword_sensor::storage::{BondedDeviceBackend, StorageError};
 
 pub struct MemoryFlash {
     pub bytes: [u8; 4096],
@@ -25,7 +25,7 @@ impl Default for MemoryFlash {
 impl MemoryFlash {
     fn range(&self, address: u32, length: usize) -> Result<std::ops::Range<usize>, StorageError> {
         let start = address
-            .checked_sub(xiao_nrf52840_sword::storage::FLASH_BONDED_DEVICE_START)
+            .checked_sub(heman_sword_sensor::storage::FLASH_BONDED_DEVICE_START)
             .ok_or(StorageError::Read)? as usize;
         let end = start.checked_add(length).ok_or(StorageError::Read)?;
         (end <= self.bytes.len())
@@ -49,7 +49,7 @@ impl BondedDeviceBackend for MemoryFlash {
             return Err(StorageError::Erase);
         }
         let start = address
-            .checked_sub(xiao_nrf52840_sword::storage::FLASH_BONDED_DEVICE_START)
+            .checked_sub(heman_sword_sensor::storage::FLASH_BONDED_DEVICE_START)
             .ok_or(StorageError::Erase)? as usize;
         if start >= self.bytes.len() {
             return Err(StorageError::Erase);

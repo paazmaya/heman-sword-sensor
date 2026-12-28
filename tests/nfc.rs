@@ -4,7 +4,7 @@ mod common;
 #[cfg(feature = "nfc")]
 mod nfc_tests {
     use crate::common::MemoryFlash;
-    use xiao_nrf52840_sword::{
+    use heman_sword_sensor::{
         authenticate_bonded_device, get_nfc_pairing_status,
         nfc::{is_valid_uid, is_valid_uid_7, NfcFieldState},
         pairing::{
@@ -45,11 +45,11 @@ mod nfc_tests {
             NfcPairingStatus::Timeout,
         ];
         for status in statuses {
-            xiao_nrf52840_sword::set_nfc_pairing_status(status);
+            heman_sword_sensor::set_nfc_pairing_status(status);
             assert_eq!(get_nfc_pairing_status(), status);
             assert_eq!(pairing_status(), status);
         }
-        xiao_nrf52840_sword::set_nfc_pairing_status(NfcPairingStatus::Idle);
+        heman_sword_sensor::set_nfc_pairing_status(NfcPairingStatus::Idle);
     }
 
     // -----------------------------------------------------------------------
@@ -59,7 +59,7 @@ mod nfc_tests {
     #[test]
     fn test_nfc_field_state_get_field_state_returns_idle() {
         assert_eq!(
-            xiao_nrf52840_sword::nfc::get_field_state(),
+            heman_sword_sensor::nfc::get_field_state(),
             NfcFieldState::Idle
         );
     }

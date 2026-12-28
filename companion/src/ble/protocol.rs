@@ -1,6 +1,6 @@
 //! Typed access to the firmware's shared BLE v1/v1.1 protocol.
 
-pub use xiao_nrf52840_sword::{
+pub use heman_sword_sensor::{
     api::{ApiCommand, ApiEvent, ApiStatus, TLV_PACKET_SIZE},
     companion_api::{Capabilities, CompanionCommand, DeviceInfo, SwordEvent, TelemetryRate},
 };

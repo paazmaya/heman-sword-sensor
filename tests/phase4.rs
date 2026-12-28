@@ -1,12 +1,12 @@
 #[cfg(feature = "nfc")]
 mod phase4_and_6_tests {
-    use xiao_nrf52840_sword::nfc::{
+    use heman_sword_sensor::nfc::{
         is_valid_nfc_user_page, read_nfc_page, write_nfc_page_sync, NfcPageShadow,
         NFC_MAX_USER_PAGE, NFC_MIN_USER_PAGE,
     };
-    use xiao_nrf52840_sword::pairing::{get_nfc_pairing_status, set_nfc_pairing_status};
-    use xiao_nrf52840_sword::pairing::{is_valid_ble_mac, PLACEHOLDER_MAC};
-    use xiao_nrf52840_sword::{NfcPairingStatus, NfcPairingStatusCell};
+    use heman_sword_sensor::pairing::{get_nfc_pairing_status, set_nfc_pairing_status};
+    use heman_sword_sensor::pairing::{is_valid_ble_mac, PLACEHOLDER_MAC};
+    use heman_sword_sensor::{NfcPairingStatus, NfcPairingStatusCell};
 
     #[test]
     fn test_is_valid_ble_mac_rejects_invalid_and_accepts_real() {

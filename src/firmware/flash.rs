@@ -7,8 +7,7 @@ use crate::{
 use core::sync::atomic::Ordering;
 use defmt::{info, warn};
 use embedded_storage_async::nor_flash::NorFlash;
-use nrf_softdevice::Flash as SdFlash;
-use xiao_nrf52840_sword::{
+use heman_sword_sensor::{
     api::{ApiEvent, ApiStatus, OP_CLEAR_BONDED_DEVICES},
     set_nfc_pairing_status,
     storage::{
@@ -17,6 +16,7 @@ use xiao_nrf52840_sword::{
     },
     BondedDevice, NfcPairingStatus,
 };
+use nrf_softdevice::Flash as SdFlash;
 
 struct SoftdeviceStorage<'a>(&'a mut SdFlash);
 

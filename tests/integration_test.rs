@@ -1,4 +1,4 @@
-use xiao_nrf52840_sword::*;
+use heman_sword_sensor::*;
 
 // ============================================================================
 // SensorData Structure Tests

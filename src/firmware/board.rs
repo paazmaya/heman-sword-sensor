@@ -6,9 +6,9 @@ use embassy_nrf::{
     peripherals,
     twim::{self, Twim},
 };
+use heman_sword_sensor::SensorData;
 use lsm6ds3tr::{interface::I2cInterface, LSM6DS3TR};
 use static_cell::ConstStaticCell;
-use xiao_nrf52840_sword::SensorData;
 
 pub(crate) fn init_i2c(
     twim0: embassy_nrf::Peri<'static, peripherals::TWISPI0>,

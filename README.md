@@ -61,7 +61,7 @@ RUSTDOCFLAGS='-D warnings -D missing_docs' \
   cargo doc --locked --workspace --no-deps --features nfc
 ```
 
-Open [generated API documentation](target/doc/xiao_nrf52840_sword/index.html)
+Open [generated API documentation](target/doc/heman_sword_sensor/index.html)
 after `cargo doc`; its examples describe the actual public APIs.
 
 For host-library line coverage, install the LLVM coverage and nextest tools:
@@ -72,7 +72,7 @@ cargo install cargo-llvm-cov --locked
 cargo install cargo-nextest --locked
 mkdir -p coverage
 cargo llvm-cov clean --workspace
-cargo llvm-cov --locked --no-report -p xiao_nrf52840_sword --features nfc --all-targets nextest
+cargo llvm-cov --locked --no-report -p heman_sword_sensor --features nfc --all-targets nextest
 cargo llvm-cov --locked --no-report -p heman-sword-companion --lib nextest
 cargo llvm-cov report --locked --lcov --output-path coverage/lcov.info --ignore-filename-regex 'companion/src/(app.rs|ble/browser.rs|audio/browser.rs)' --fail-under-lines 100
 ```
@@ -429,7 +429,7 @@ secrets or enforce ownership.
 rustup target add thumbv7em-none-eabihf
 rustup component add llvm-tools-preview
 cargo build --locked --release --features embedded --target thumbv7em-none-eabihf
-bash scripts/check-firmware.sh target/thumbv7em-none-eabihf/release/xiao_nrf52840_sword
+bash scripts/check-firmware.sh target/thumbv7em-none-eabihf/release/heman_sword_sensor
 ```
 
 `.cargo/config.toml` supplies Cortex-M/defmt linker flags; `memory.x` reserves:
@@ -463,7 +463,7 @@ Use the volume path containing `INFO_UF2.TXT` (the parent directory of the
 printed path) when flashing. For example:
 
 ```sh
-bash scripts/flash-usb.sh target/thumbv7em-none-eabihf/release/xiao_nrf52840_sword "/Volumes/XIAO-SENSE"
+bash scripts/flash-usb.sh target/thumbv7em-none-eabihf/release/heman_sword_sensor "/Volumes/XIAO-SENSE"
 ```
 
 The script converts the ELF to Intel HEX and then to an nRF52840 UF2 image,
